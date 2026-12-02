@@ -1014,7 +1014,7 @@ mod tests {
         let events = [boundary, target.clone(), later];
         for marker in [event_id!("$boundary:example.org"), target_id] {
             let mut receipts = ReadReceipts::default();
-            assert!(receipts.find_and_process_events(marker, own, events.iter()));
+            assert!(receipts.find_and_process_events(marker, own, events.iter().rev()));
             assert_eq!(
                 (receipts.num_unread, receipts.num_notifications, receipts.num_mentions),
                 (1, 1, 0)
