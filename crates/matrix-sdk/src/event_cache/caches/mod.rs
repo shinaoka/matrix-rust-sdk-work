@@ -556,7 +556,7 @@ impl Caches {
                 thread
                     .handle_joined_room_update(
                         Default::default(),
-                        read_receipts::MaybeReceiptEventContent::none(),
+                        MaybeReceiptEventContent::none(),
                     )
                     .await?;
             }

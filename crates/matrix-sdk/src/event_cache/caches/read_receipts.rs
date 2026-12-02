@@ -100,10 +100,8 @@
 //! [`ThreadEventCache`]: super::thread::ThreadEventCache
 
 use std::{
-    borrow::Borrow,
     collections::{BTreeMap, HashSet},
-    hash::Hash,
-    ops::{ControlFlow, Deref, DerefMut, Not},
+    ops::{ControlFlow, Deref, DerefMut},
 };
 
 use matrix_sdk_base::{
