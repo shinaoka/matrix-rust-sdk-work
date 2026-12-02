@@ -36,7 +36,7 @@ fn redaction_event_does_not_leave_a_notification_after_the_message_is_read() {
             events.push(later.clone());
         }
         let mut receipts = ReadReceipts::default();
-        assert!(receipts.find_and_process_events(boundary_id, own, events.iter()));
+        assert!(receipts.find_and_process_events(boundary_id, own, events.iter().rev()));
         let expected = u64::from(include_later);
         assert_eq!(
             (receipts.num_unread, receipts.num_notifications, receipts.num_mentions),
@@ -46,7 +46,7 @@ fn redaction_event_does_not_leave_a_notification_after_the_message_is_read() {
         assert!(receipts.find_and_process_events(
             event_id!("$redaction:example.invalid"),
             own,
-            events.iter()
+            events.iter().rev()
         ));
         assert_eq!(
             (receipts.num_unread, receipts.num_notifications, receipts.num_mentions),
