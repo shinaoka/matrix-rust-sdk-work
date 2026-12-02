@@ -245,6 +245,8 @@ impl<'a> SendRawMessageLikeEvent<'a> {
     pub(crate) fn require_backed_up_session(mut self) -> Self {
         self.require_backed_up_session = true;
         self
+    }
+
     /// Send the event as a delayed event ([MSC4140]) instead of sending it
     /// right away.
     ///
@@ -359,6 +361,7 @@ impl<'a> IntoFuture for SendDelayedRawMessageLikeEvent<'a> {
                     tracing_span,
                     transaction_id,
                     request_config,
+                    require_backed_up_session,
                     #[cfg(feature = "unstable-msc4354")]
                     sticky_duration,
                 },
@@ -367,8 +370,14 @@ impl<'a> IntoFuture for SendDelayedRawMessageLikeEvent<'a> {
 
         let fut = async move {
             let PreparedMessageLikeEvent { txn_id, event_type, content, encryption_info: _ } =
-                prepare_message_like_event(room, event_type, content, transaction_id, false)
-                    .await?;
+                prepare_message_like_event(
+                    room,
+                    event_type,
+                    content,
+                    transaction_id,
+                    require_backed_up_session,
+                )
+                .await?;
 
             let request = send_delayed_event::msc4140::Request::new_raw(
                 event_type.into(),
