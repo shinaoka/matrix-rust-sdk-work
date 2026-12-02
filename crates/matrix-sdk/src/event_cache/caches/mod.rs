@@ -34,6 +34,7 @@ use tokio::sync::{
 use tracing::debug;
 
 use self::{
+    read_receipts::MaybeReceiptEventContent,
     room::RoomEventCacheUpdate, subscriber::AutoShrinkMessage, thread::ThreadEventCacheUpdate,
 };
 use super::{
@@ -366,6 +367,7 @@ impl Caches {
             own_room_read_receipts,
             thread_read_receipts,
             own_thread_read_receipts,
+            own_unthreaded_read_receipts,
         } = EphemeralEvents::from_sync(room.own_user_id(), original_ephemeral);
 
         // Room.
@@ -403,6 +405,7 @@ impl Caches {
                 aggregator::aggregate_timeline_and_read_receipts_for_threads(
                     &original_timeline,
                     own_thread_read_receipts,
+                    own_unthreaded_read_receipts,
                     all_states.threads(),
                     all_states.room(),
                     &internals.room_version_rules.redaction,
@@ -510,6 +513,7 @@ impl Caches {
                 aggregator::aggregate_timeline_and_read_receipts_for_threads(
                     &original_timeline,
                     BTreeMap::new(),
+                    MaybeReceiptEventContent::none(),
                     all_caches_states.threads(),
                     all_caches_states.room(),
                     &internals.room_version_rules.redaction,

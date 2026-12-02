@@ -42,6 +42,7 @@ use super::{
 pub async fn aggregate_timeline_and_read_receipts_for_threads<'sync, 'state>(
     timeline: &'sync Timeline,
     own_read_receipts: BTreeMap<OwnedEventId, MaybeReceiptEventContent>,
+    own_unthreaded_read_receipts: MaybeReceiptEventContent,
     existing_threads: StateLockReadGuard<'state, HashMap<OwnedEventId, ThreadEventCacheState>>,
     maybe_room: Option<StateLockReadGuard<'state, RoomEventCacheState>>,
     redaction_rules: &'sync RedactionRules,
@@ -202,11 +203,7 @@ pub async fn aggregate_timeline_and_read_receipts_for_threads<'sync, 'state>(
         new_events_by_thread.entry(thread_root).or_insert_with(default_entry).1 = read_receipts;
     }
 
-    let unthreaded = filter_read_receipts_and_group_by(ephemeral, |thread| {
-        matches!(thread, ReceiptThread::Unthreaded).then_some(())
-    })
-    .collect::<Vec<_>>();
-    if !unthreaded.is_empty() {
+    if let Some(unthreaded) = own_unthreaded_read_receipts.as_ref() {
         // A room-wide receipt must also wake threads with no new events.
         let roots = existing_threads
             .keys()
@@ -219,8 +216,8 @@ pub async fn aggregate_timeline_and_read_receipts_for_threads<'sync, 'state>(
                 .or_insert_with(default_entry)
                 .1
                 .get_or_insert_with(|| ReceiptEventContent(BTreeMap::new()));
-            for (_, (event_id, event_receipts)) in &unthreaded {
-                let entry = receipts.entry((*event_id).clone()).or_default();
+            for (event_id, event_receipts) in unthreaded.iter() {
+                let entry = receipts.entry(event_id.clone()).or_default();
                 for (kind, users) in event_receipts.iter() {
                     entry.entry(kind.clone()).or_default().extend(users.clone());
                 }
@@ -308,6 +305,11 @@ pub struct EphemeralEvents {
 
     /// Read receipts of the own user for each thread, grouped by thread root.
     pub own_thread_read_receipts: BTreeMap<OwnedEventId, MaybeReceiptEventContent>,
+
+    /// Unthreaded read receipts of the own user. They also belong to
+    /// [`Self::own_room_read_receipts`], and are additionally applied to every
+    /// thread, since a room-wide receipt marks threads as read too.
+    pub own_unthreaded_read_receipts: MaybeReceiptEventContent,
 }
 
 /// The room or thread a read receipt belongs to. This is a helper to be able to
@@ -340,6 +342,7 @@ impl EphemeralEvents {
             own_room_read_receipts: MaybeReceiptEventContent::none(),
             thread_read_receipts: BTreeMap::new(),
             own_thread_read_receipts: BTreeMap::new(),
+            own_unthreaded_read_receipts: MaybeReceiptEventContent::none(),
         };
 
         for event in ephemeral {
@@ -363,6 +366,13 @@ impl EphemeralEvents {
                                 &event_id,
                                 (&receipt_type, (own_user_id, &receipt)),
                             )));
+
+                            if matches!(receipt.thread, ReceiptThread::Unthreaded) {
+                                this.own_unthreaded_read_receipts.extend(once((
+                                    &event_id,
+                                    (&receipt_type, (own_user_id, &receipt)),
+                                )));
+                            }
                         }
 
                         this.all_receipts_mut(group)
@@ -457,6 +467,7 @@ mod tests {
             own_room_read_receipts,
             thread_read_receipts,
             own_thread_read_receipts,
+            own_unthreaded_read_receipts: _,
         } = EphemeralEvents::from_sync(own, ephemeral);
 
         // Room, all users: only the own unthreaded receipt.
