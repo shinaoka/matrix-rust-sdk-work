@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use matrix_sdk_base::{StateStore, StoreError};
 use matrix_sdk_common::timer;
-use ruma::{OwnedRoomId, UserId, api::client::sync::sync_events::v5 as http};
+use ruma::{OwnedRoomId, UserId, api::client::sync::sync_events::msc4186 as http};
 use tracing::{info, trace, warn};
 
 use super::{FrozenSlidingSyncList, SlidingSync, SlidingSyncPositionMarkers};

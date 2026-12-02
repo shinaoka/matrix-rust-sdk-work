@@ -11,7 +11,7 @@ use ruma::{
     OwnedRoomId,
     api::client::{
         state::get_state_event_for_key::v3::{Request, StateEventFormat},
-        sync::sync_events::v5,
+        sync::sync_events::msc4186 as v5,
     },
     events::{AnyStateEvent, AnySyncStateEvent, StateEvent, StateEventType},
     serde::Raw,
