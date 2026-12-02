@@ -1006,7 +1006,6 @@ impl BaseClient {
         #[cfg(feature = "e2e-encryption")]
         let members_missing_reason = room.members_missing_reason();
 
-        let mut chunk = Vec::with_capacity(response.chunk.len());
         let mut context = Context::default();
 
         #[cfg(feature = "e2e-encryption")]

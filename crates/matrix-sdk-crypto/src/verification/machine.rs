@@ -39,9 +39,7 @@ use ruma::{
     uint,
 };
 use tokio::sync::{Mutex, watch};
-#[cfg(test)]
-use tracing::instrument;
-use tracing::{debug, info, trace, warn};
+use tracing::{Span, debug, info, instrument, trace, warn};
 
 use super::{
     FlowId, Verification, VerificationResult, VerificationStore,
@@ -2292,15 +2290,12 @@ mod tests {
     use std::{collections::HashSet, sync::Arc, time::Duration};
 
     use futures_util::{FutureExt, StreamExt};
-    use matrix_sdk_test::async_test;
-    use ruma::{
-        TransactionId,
-        events::{AnyToDeviceEventContent, key::verification::cancel::CancelCode},
     use matrix_sdk_test::{async_test, event_factory::EventFactory};
     use ruma::{
         MilliSecondsSinceUnixEpoch, TransactionId, UserId, event_id,
         events::{
-            AnyMessageLikeEvent,
+            AnyMessageLikeEvent, AnyToDeviceEventContent,
+            key::verification::cancel::CancelCode,
             room::message::{MessageType, RoomMessageEventContent},
         },
         room_id, user_id,
@@ -3121,6 +3116,8 @@ mod tests {
         assert!(info.cancelled_by_us());
         assert_eq!(info.cancel_code(), &CancelCode::UnexpectedMessage);
         assert_eq!(machine.outgoing_messages().len(), 1);
+    }
+
     /// Build an in-room verification request sent by Bob and addressed to
     /// `to`.
     fn in_room_request_from_bob(to: &UserId) -> AnyMessageLikeEvent {
