@@ -607,8 +607,9 @@ mod tests {
             },
         };
         use matrix_sdk_test::{
-            JoinedRoomBuilder, SyncResponseBuilder, TestRoom, event_factory::EventFactory,
-            test_json, test_json::keys_query_sets::IdentityChangeDataSet,
+            DEFAULT_TEST_ROOM_ID, JoinedRoomBuilder, SyncResponseBuilder,
+            event_factory::EventFactory, test_json,
+            test_json::keys_query_sets::IdentityChangeDataSet,
         };
         use ruma::{
             OwnedUserId, TransactionId, UserId,
