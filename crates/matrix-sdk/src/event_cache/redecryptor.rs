@@ -1268,7 +1268,7 @@ pub(crate) struct Redecryptor {
 impl Redecryptor {
     /// Whether the redecryption background task has finished.
     pub(super) fn is_finished(&self) -> bool {
-        self._task.is_finished()
+        self._main_task.is_finished() || self._collator_task.is_finished()
     }
 
     /// Create a new [`Redecryptor`].
@@ -1384,7 +1384,7 @@ impl Redecryptor {
 
                         trace!(?request, "Received a redecryption request");
                         counters_bump(
-                            late_decryption_counters,
+                            &late_decryption_counters,
                             |c| c.explicit_retry_requests += 1,
                         );
 
