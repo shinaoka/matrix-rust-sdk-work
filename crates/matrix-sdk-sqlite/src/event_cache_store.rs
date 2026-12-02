@@ -2391,7 +2391,7 @@ mod tests {
             RawChunk, Update,
         },
     };
-    use matrix_sdk_test::{DEFAULT_TEST_ROOM_ID, async_test, event_factory::EventFactory};
+    use matrix_sdk_test::{TestRoom, User, async_test, event_factory::EventFactory};
     use ruma::{EventId, OwnedEventId, RoomId, event_id, room_id, user_id};
     use tempfile::{TempDir, tempdir};
 
