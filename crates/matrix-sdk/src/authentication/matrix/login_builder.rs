@@ -88,6 +88,7 @@ pub struct LoginBuilder {
     device_id: Option<String>,
     initial_device_display_name: Option<String>,
     request_refresh_token: bool,
+    request_config: Option<RequestConfig>,
 }
 
 impl LoginBuilder {
@@ -98,6 +99,7 @@ impl LoginBuilder {
             device_id: None,
             initial_device_display_name: None,
             request_refresh_token: false,
+            request_config: None,
         }
     }
 
@@ -159,6 +161,19 @@ impl LoginBuilder {
         self
     }
 
+    /// Set the request configuration used for the login request.
+    ///
+    /// By default the request uses [`RequestConfig::short_retry()`], so a
+    /// transient failure (including a rate limit) is retried a few times. When
+    /// the server asks the client to wait a long time (for example
+    /// `M_LIMIT_EXCEEDED` with a large `retry_after_ms`), those retries can hide
+    /// the refusal from the caller for many minutes. Pass a configuration with
+    /// retries disabled to receive the server's typed error immediately.
+    pub fn request_config(mut self, config: RequestConfig) -> Self {
+        self.request_config = Some(config);
+        self
+    }
+
     /// Send the login request.
     ///
     /// Instead of calling this function and `.await`ing its return value, you
@@ -186,8 +201,8 @@ impl LoginBuilder {
             refresh_token: self.request_refresh_token,
         });
 
-        let response =
-            client.send(request).with_request_config(RequestConfig::short_retry()).await?;
+        let request_config = self.request_config.unwrap_or_else(RequestConfig::short_retry);
+        let response = client.send(request).with_request_config(request_config).await?;
         self.auth
             .receive_login_response(
                 &response,
