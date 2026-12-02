@@ -680,8 +680,6 @@ impl RoomEventCacheInner {
         let (stored_prev_batch_token, timeline_event_diffs, mut sync_observation) =
             state.handle_sync(timeline, &read_receipts).await?;
 
-        drop(state);
-
         if let Some(observation) = sync_observation.as_mut() {
             observation.sequence =
                 self.next_sync_observation_sequence.fetch_add(1, Ordering::Relaxed);
@@ -710,6 +708,8 @@ impl RoomEventCacheInner {
                 Some(RoomEventCacheGenericUpdate { room_id: self.room_id.clone() }),
             );
         }
+
+        drop(state);
 
         if !ambiguity_changes.is_empty() || avatar_changes.as_ref().is_some_and(|c| !c.is_empty()) {
             self.update_sender.send(
