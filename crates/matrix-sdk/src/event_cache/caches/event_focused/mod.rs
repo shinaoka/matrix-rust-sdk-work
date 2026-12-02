@@ -798,6 +798,7 @@ mod tests {
 
     use super::{
         EventFocusThreadMode, EventFocusedCacheState, EventFocusedPaginationMode, EventLocalWindow,
+        LinkedChunkUpdateSender,
     };
     use crate::{
         event_cache::caches::event_linked_chunk::EventLinkedChunk, room::WeakRoom,
@@ -812,6 +813,9 @@ mod tests {
         let client = MockClientBuilder::new(None).build().await;
         client.base_client().get_or_create_room(room_id, RoomState::Joined);
 
+        #[cfg(feature = "experimental-search")]
+        let (search_index_sender, _search_index_receiver) = tokio::sync::mpsc::unbounded_channel();
+
         EventFocusedCacheState {
             room: WeakRoom::new(client.downgrade(), room_id.to_owned()),
             focused_event_id: focused_event_id.to_owned(),
@@ -820,7 +824,10 @@ mod tests {
             initial_num_context_events: 0,
             thread_mode,
             update_sender: tokio::sync::broadcast::Sender::new(4),
-            linked_chunk_update_sender: tokio::sync::broadcast::Sender::new(4),
+            linked_chunk_update_sender: LinkedChunkUpdateSender::new(
+                #[cfg(feature = "experimental-search")]
+                search_index_sender,
+            ),
         }
     }
 
