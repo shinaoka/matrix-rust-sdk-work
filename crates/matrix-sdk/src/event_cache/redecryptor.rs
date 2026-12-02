@@ -115,9 +115,9 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
-    mem,
+    fmt, mem,
     pin::pin,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex as StdMutex, Weak},
 };
 
 use as_variant::as_variant;
@@ -1188,6 +1188,9 @@ struct RoomKeyCollator {
     withheld: VecDeque<RoomKeyWithheldInfo>,
     /// A flag denoting if the room key stream lagged.
     pub lagged: bool,
+    /// A flag denoting if the OlmMachine's room key (or withheld) stream was
+    /// closed and had to be re-subscribed.
+    pub recreated: bool,
 }
 
 impl RoomKeyCollator {
@@ -1277,6 +1280,7 @@ impl Redecryptor {
         cache: Weak<EventCacheInner>,
         receiver: UnboundedReceiver<DecryptionRetryRequest>,
         linked_chunk_update_sender: &LinkedChunkUpdateSender,
+        late_decryption_counters: Arc<StdMutex<RoomKeyLateDecryptionCounters>>,
     ) -> Self {
         let linked_chunk_stream = BroadcastStream::new(linked_chunk_update_sender.subscribe());
         let backup_state_stream = client.encryption().backups().state_stream();
@@ -1318,6 +1322,7 @@ impl Redecryptor {
                     backup_state_stream,
                     collator,
                     collator_notify,
+                    late_decryption_counters,
                 )
                 .await;
             })
@@ -1356,6 +1361,7 @@ impl Redecryptor {
         backup_state_stream: impl Stream<Item = Result<BackupState, BroadcastStreamRecvError>>,
         collator: Arc<Mutex<RoomKeyCollator>>,
         collator_notify: Arc<Notify>,
+        late_decryption_counters: Arc<StdMutex<RoomKeyLateDecryptionCounters>>,
     ) {
         // We pin the decryption request stream here we don't want to miss
         // messages coming from the stream while recreating it unnecessarily.
@@ -1409,7 +1415,22 @@ impl Redecryptor {
                     // fresh collector without us blocking it.
                     let collator = mem::take(&mut *collator.lock());
 
+                    // This is the single point where the collator hands room
+                    // key updates over to the redecryption work, so the
+                    // room-key counters are bumped here and nowhere else
+                    // (once per delivered batch, not per stream event).
+                    if collator.recreated {
+                        counters_bump(
+                            &late_decryption_counters,
+                            |c| c.room_key_stream_recreated += 1,
+                        );
+                    }
+
                     if collator.lagged {
+                        counters_bump(
+                            &late_decryption_counters,
+                            |c| c.room_key_stream_lagged += 1,
+                        );
                         // We missed some room keys, we need to report this in
                         // case a listener has and idea which UTDs we should
                         // attempt to redecrypt.
@@ -1435,6 +1456,13 @@ impl Redecryptor {
 
                     if !collator.room_keys.is_empty() {
                         trace!(?collator.room_keys, "Received new room keys");
+                        counters_bump(
+                            &late_decryption_counters,
+                            |c| {
+                                c.room_key_updates_broadcast += 1;
+                                c.redecryption_requests += collator.room_keys.len() as u64;
+                            },
+                        );
 
                         for key in collator.room_keys_iter() {
                             let _ = cache
@@ -1487,6 +1515,10 @@ impl Redecryptor {
                             );
                         }
                         Err(_) => {
+                            counters_bump(
+                                &late_decryption_counters,
+                                |c| c.room_key_stream_lagged += 1,
+                            );
                             if send_report_and_retry_memory_events(&cache, RedecryptorReport::Lagging).await.is_err() {
                                 break;
                             }
@@ -1578,7 +1610,10 @@ impl Redecryptor {
                                 collator.lock().lagged = true;
                             }
                             None => {
-                                // The sender was dropped - resubscribe.
+                                // The sender was dropped - resubscribe, and let
+                                // the main task know the stream got recreated.
+                                collator.lock().recreated = true;
+                                notify.notify_one();
                                 continue 'resubscribe
                             }
                         }
@@ -1602,7 +1637,11 @@ impl Redecryptor {
                             // Report that the stream got recreated so
                             // listeners know about it, at the same time retry
                             // to decrypt anything we have cached in memory.
-                            collator.lock().lagged = true;
+                            {
+                                let mut collator = collator.lock();
+                                collator.lagged = true;
+                                collator.recreated = true;
+                            }
                             notify.notify_one();
                             continue 'resubscribe
                         }
@@ -2148,6 +2187,8 @@ mod tests {
         assert!(zero_match_seen, "zero-match retry attempt was not counted");
         assert_eq!(diagnostics.counters.redecryption_failed, 0);
         assert_eq!(diagnostics.counters.redecryption_store_failed, 0);
+    }
+
     #[cfg(feature = "experimental-search")]
     #[async_test]
     async fn test_redecrypted_event_is_indexed() {
@@ -2653,6 +2694,8 @@ mod tests {
                 .expect("subscribing should succeed");
 
         pagination_task.abort();
+    }
+
     #[async_test]
     async fn test_event_is_redecrypted_even_if_redecryptor_busy() {
         let room_id = room_id!("!test:localhost");
