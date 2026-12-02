@@ -607,9 +607,8 @@ mod tests {
             },
         };
         use matrix_sdk_test::{
-            DEFAULT_TEST_ROOM_ID, JoinedRoomBuilder, SyncResponseBuilder,
-            event_factory::EventFactory, test_json,
-            test_json::keys_query_sets::IdentityChangeDataSet,
+            JoinedRoomBuilder, SyncResponseBuilder, TestRoom, event_factory::EventFactory,
+            test_json, test_json::keys_query_sets::IdentityChangeDataSet,
         };
         use ruma::{
             OwnedUserId, TransactionId, UserId,
@@ -846,14 +845,12 @@ mod tests {
 
             async fn bob_membership_change(&mut self, new_state: MembershipState) {
                 let f = EventFactory::new().sender(user_id!("@example:localhost"));
-                let sync_response = self
-                    .sync_response_builder
-                    .add_joined_room(
-                        JoinedRoomBuilder::new(&DEFAULT_TEST_ROOM_ID).add_state_event(
+                let sync_response =
+                    self.sync_response_builder
+                        .add_joined_room(JoinedRoomBuilder::default().add_state_event(
                             f.member(&self.bob_user_id).membership(new_state.clone()),
-                        ),
-                    )
-                    .build_sync_response();
+                        ))
+                        .build_sync_response();
                 self.room.client.process_sync(sync_response).await.unwrap();
 
                 // Make sure the membership stuck as expected
@@ -906,7 +903,7 @@ mod tests {
         ) -> Room {
             let f = EventFactory::new().sender(user_id!("@example:localhost"));
             let create_room_sync_response = sync_response_builder
-                .add_joined_room(JoinedRoomBuilder::new(&DEFAULT_TEST_ROOM_ID).add_state_event(
+                .add_joined_room(JoinedRoomBuilder::default().add_state_event(
                     f.member(user_id!("@example:localhost")).display_name("example"),
                 ))
                 .build_sync_response();
@@ -925,7 +922,7 @@ mod tests {
             let f = EventFactory::new().sender(user_id!("@example:localhost"));
             let create_room_sync_response = builder
                 .add_joined_room(
-                    JoinedRoomBuilder::new(&DEFAULT_TEST_ROOM_ID)
+                    JoinedRoomBuilder::default()
                         .add_state_event(
                             f.member(user_id!("@example:localhost")).display_name("example"),
                         )
@@ -934,6 +931,7 @@ mod tests {
                 .build_sync_response();
             client.process_sync(create_room_sync_response).await.unwrap();
             let room = client.get_room(&DEFAULT_TEST_ROOM_ID).expect("Room should exist");
+            room.inner.mark_members_synced();
             room.inner.mark_members_synced();
 
             assert_eq!(room.state(), RoomState::Joined);

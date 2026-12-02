@@ -1464,3 +1464,53 @@ fn sign_cross_signing_key(
         signature.to_base64(),
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use insta::{assert_json_snapshot, with_settings};
+
+    use super::{KeyDistributionTestData, VerificationViolationTestData};
+    use crate::ruma_response_to_json;
+
+    #[test]
+    fn test_key_distribution_me_keys_query_response() {
+        with_settings!({sort_maps => true, prepend_module_to_snapshot => false}, {
+            assert_json_snapshot!(
+                "KeyDistributionTestData__me_keys_query_response",
+                ruma_response_to_json(KeyDistributionTestData::me_keys_query_response()),
+            );
+        });
+    }
+
+    #[test]
+    fn test_key_distribution_dan_keys_query_response() {
+        with_settings!({sort_maps => true, prepend_module_to_snapshot => false}, {
+            assert_json_snapshot!(
+                "KeyDistributionTestData__dan_keys_query_response",
+                ruma_response_to_json(KeyDistributionTestData::dan_keys_query_response()),
+            );
+        });
+    }
+
+    #[test]
+    fn test_key_distribution_dan_keys_query_response_device_loggedout() {
+        with_settings!({sort_maps => true, prepend_module_to_snapshot => false}, {
+            assert_json_snapshot!(
+                "KeyDistributionTestData__dan_keys_query_response_device_loggedout",
+                ruma_response_to_json(
+                    KeyDistributionTestData::dan_keys_query_response_device_loggedout()
+                ),
+            );
+        });
+    }
+
+    #[test]
+    fn test_verification_violation_own_keys_query_response_1() {
+        with_settings!({sort_maps => true, prepend_module_to_snapshot => false}, {
+            assert_json_snapshot!(
+                "VerificationViolationTestData__own_keys_query_response_1",
+                ruma_response_to_json(VerificationViolationTestData::own_keys_query_response_1()),
+            );
+        });
+    }
+}

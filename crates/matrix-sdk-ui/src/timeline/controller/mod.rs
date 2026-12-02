@@ -20,6 +20,7 @@ use std::{
 };
 
 use as_variant::as_variant;
+use eyeball::SharedObservable;
 use eyeball_im::{VectorDiff, VectorSubscriberStream};
 use eyeball_im_util::vector::{FilterMap, VectorObserverExt};
 use futures_core::Stream;
@@ -237,6 +238,9 @@ pub(super) struct TimelineController<P: RoomDataProvider = Room> {
     /// Settings applied to this timeline.
     pub(super) settings: TimelineSettings,
 
+    /// The ID of the closest visible event at or before the user's
+    /// `m.fully_read` marker.
+    pub(super) fully_read_event_id: SharedObservable<Option<OwnedEventId>>,
     /// Latest gap-repair publication settled at the observable timeline
     /// boundary. The watch value makes completion race-safe when the event
     /// cache task wins the race with the repair caller.
@@ -462,7 +466,7 @@ impl<P: RoomDataProvider> TimelineController<P> {
         };
 
         let focus = Arc::new(focus);
-        let state = Arc::new(RwLock::new(TimelineState::new(
+        let state = TimelineState::new(
             event_cache.clone(),
             focus.clone(),
             room_data_provider.own_user_id().to_owned(),
@@ -471,11 +475,13 @@ impl<P: RoomDataProvider> TimelineController<P> {
             unable_to_decrypt_hook,
             is_room_encrypted,
             None,
-        )));
+        );
+        let fully_read_event_id = state.meta.fully_read_event_id.clone();
+        let state = Arc::new(RwLock::new(state));
 
         let (gap_repair_projection_tx, _) = watch::channel(None);
 
-        Ok(Self { state, focus, room_data_provider, settings, gap_repair_projection_tx })
+        Ok(Self { state, focus, room_data_provider, settings, gap_repair_projection_tx, fully_read_event_id })
     }
 
     /// Finish one raw gap-repair publication at the observable UI boundary.

@@ -74,7 +74,7 @@ use matrix_sdk::{
 };
 pub use room_list::*;
 use ruma::{
-    OwnedRoomId, RoomId, UInt, UserId, api::client::sync::sync_events::v5 as http, assign,
+    OwnedRoomId, RoomId, UInt, UserId, api::client::sync::sync_events::msc4186 as http, assign,
     events::StateEventType,
 };
 pub use state::*;
@@ -113,6 +113,8 @@ const DEFAULT_REQUIRED_STATE: &[(StateEventType, &str)] = &[
     // Required for `Room::retention`/`Room::effective_retention` (MSC1763) to
     // see room-level retention overrides.
     (StateEventType::RoomRetention, ""),
+    // Required for the image packs of the current room and of its spaces.
+    (StateEventType::RoomImagePack, "*"),
 ];
 
 /// The default `required_state` constant value for sliding sync room
@@ -347,7 +349,7 @@ impl RoomListService {
 
                 builder = builder.with_thread_subscriptions_extension(
                     assign!(http::request::ThreadSubscriptions::default(), {
-                        enabled: Some(true),
+                        enabled: true,
                         limit: Some(ruma::uint!(10))
                     }),
                 );
@@ -502,7 +504,7 @@ impl RoomListService {
                         .await;
 
                         // `SlidingSync::sync` returns only after client response handling,
-                        // including the event-cache commit, and a successful v5 response has
+                        // including the event-cache commit, and a successful msc4186 response has
                         // committed its required `pos`. Publish only coarse process-local
                         // evidence after that work has completed.
                         let (range_fully_loaded, maximum_number_of_rooms) = self
@@ -1081,7 +1083,7 @@ mod tests {
     use matrix_sdk::{SlidingSyncMode, ThreadingSupport, test_utils::mocks::MatrixMockServer};
     use matrix_sdk_test::{TestError, async_test};
     use ruma::{
-        api::client::sync::sync_events::v5, assign, events::StateEventType, room_id, uint, user_id,
+        api::client::sync::sync_events::msc4186, assign, events::StateEventType, room_id, uint, user_id,
     };
     use serde_json::Value;
     use wiremock::ResponseTemplate;
@@ -1162,10 +1164,10 @@ mod tests {
         let _success_guard = server
             .mock_sliding_sync()
             .ok({
-                let mut response = v5::Response::new("private-reconnect-pos".to_owned());
+                let mut response = msc4186::Response::new("private-reconnect-pos".to_owned());
                 response.lists.insert(
                     ALL_ROOMS_LIST_NAME.to_owned(),
-                    assign!(v5::response::List::default(), { count: uint!(0) }),
+                    assign!(msc4186::response::List::default(), { count: uint!(0) }),
                 );
                 response
             })
@@ -1948,10 +1950,10 @@ mod tests {
         let _mock_guard = server
             .mock_sliding_sync()
             .ok({
-                let mut response = v5::Response::new("0".to_owned());
+                let mut response = msc4186::Response::new("0".to_owned());
                 response.lists.insert(
                     ALL_ROOMS_LIST_NAME.to_owned(),
-                    assign!(v5::response::List::default(), { count: uint!(0) }),
+                    assign!(msc4186::response::List::default(), { count: uint!(0) }),
                 );
                 response
             })
@@ -2033,10 +2035,10 @@ mod tests {
             let _mock_guard = server
                 .mock_sliding_sync()
                 .ok({
-                    let mut response = v5::Response::new("0".to_owned());
+                    let mut response = msc4186::Response::new("0".to_owned());
                     response.lists.insert(
                         ALL_ROOMS_LIST_NAME.to_owned(),
-                        assign!(v5::response::List::default(), { count: uint!(0) }),
+                        assign!(msc4186::response::List::default(), { count: uint!(0) }),
                     );
                     response
                 })

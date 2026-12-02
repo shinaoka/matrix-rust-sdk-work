@@ -101,9 +101,9 @@
 
 use std::{
     borrow::Borrow,
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     hash::Hash,
-    ops::{ControlFlow, Deref, DerefMut},
+    ops::{ControlFlow, Deref, DerefMut, Not},
 };
 
 use matrix_sdk_base::{
@@ -120,7 +120,9 @@ use ruma::{
     EventId, OwnedEventId, OwnedUserId, RoomId, UserId,
     events::{
         AnySyncTimelineEvent, MessageLikeEventType,
-        receipt::{Receipt, ReceiptEventContent, ReceiptThread, ReceiptType, Receipts},
+        receipt::{
+            Receipt, ReceiptEventContent, ReceiptThread, ReceiptType, Receipts, UserReceipts,
+        },
         relation::RelationType,
     },
     serde::Raw,
@@ -168,32 +170,17 @@ fn paginate_for_read_receipt(
     }
 }
 
-/// The receipt event ids the unread counts are still chasing, i.e. those whose
-/// target event hasn't been found in the linked chunk yet.
-pub(super) fn unresolved_receipt_targets(read_receipts: &ReadReceipts) -> HashSet<&EventId> {
-    read_receipts
-        .pending
-        .iter()
-        .map(|event_id| &**event_id)
-        .chain(read_receipts.latest_active.as_ref().map(|receipt| &*receipt.event_id))
-        .collect()
-}
-
-/// Whether `events` contains the target of one of `targets`.
-pub(super) fn contains_a_receipt_target<T>(events: &[TimelineEvent], targets: &HashSet<T>) -> bool
-where
-    T: Borrow<EventId> + Eq + Hash,
-{
-    events.iter().any(|event| event.event_id().is_some_and(|id| targets.contains(id)))
-}
-
 /// A stop predicate that fires as soon as a batch loads any of `targets`. With
 /// no targets it never fires, so the request runs to its batch cap.
 fn stop_on_event_ids(
     targets: HashSet<OwnedEventId>,
 ) -> impl FnMut(&BackPaginationOutcome) -> ControlFlow<()> + Send + 'static {
     move |outcome| {
-        if contains_a_receipt_target(&outcome.events, &targets) {
+        if outcome
+            .events
+            .iter()
+            .any(|event| event.event_id().is_some_and(|id| targets.contains(id)))
+        {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -211,6 +198,9 @@ trait ReadReceiptsExt {
 
     /// Try to find the event to which the receipt attaches to, and if found,
     /// will update the notification count in the room.
+    ///
+    /// `events` must be iterated from the most recent to the least recent
+    /// event.
     fn find_and_process_events<'a>(
         &mut self,
         receipt_event_id: &EventId,
@@ -273,6 +263,9 @@ impl ReadReceiptsExt for ReadReceipts {
 
     /// Try to find the event to which the receipt attaches to, and if found,
     /// will update the notification count in the room.
+    ///
+    /// `events` must be iterated from the most recent to the least recent
+    /// event, so that only the events after the receipt are visited.
     #[instrument(skip_all)]
     fn find_and_process_events<'a>(
         &mut self,
@@ -280,28 +273,32 @@ impl ReadReceiptsExt for ReadReceipts {
         user_id: &UserId,
         events: impl Iterator<Item = &'a TimelineEvent>,
     ) -> bool {
-        let mut counting_receipts = false;
+        // Keep the previous counts, in case the receipt event isn't found.
+        let (num_unread, num_notifications, num_mentions) =
+            (self.num_unread, self.num_notifications, self.num_mentions);
+
+        self.reset();
 
         for event in events {
             // Sliding sync sometimes sends the same event multiple times, so it
             // can be at the beginning and end of a batch, for instance. In that
-            // case, just reset every time we see the event matching the
-            // receipt.
+            // case, only the events after the most recent occurrence of the
+            // event matching the receipt must be counted: since we're iterating
+            // backwards, it's the first one we see.
             if event.event_id() == Some(receipt_event_id) {
-                // Bingo! Switch over to the counting state, after resetting the
-                // previous counts.
-                trace!("Found the event the receipt was referring to! Starting to count.");
-                self.reset();
-                counting_receipts = true;
-                continue;
+                trace!("Found the event the receipt was referring to! Stopping the count.");
+                return true;
             }
 
-            if counting_receipts {
-                self.process_event(event, user_id);
-            }
+            self.process_event(event, user_id);
         }
 
-        counting_receipts
+        // The receipt event hasn't been found: restore the previous counts.
+        self.num_unread = num_unread;
+        self.num_notifications = num_notifications;
+        self.num_mentions = num_mentions;
+
+        false
     }
 }
 
@@ -698,11 +695,13 @@ pub(crate) async fn compute_unread_counts<T>(
         read_receipts.latest_active = Some(LatestReadReceipt { event_id: event_id.clone() });
 
         // The event for the receipt is in the linked chunk, so we'll find it
-        // and can count safely from here.
+        // and can count safely from here. Iterate backwards, so that only the
+        // events after the receipt are visited, instead of the whole linked
+        // chunk.
         read_receipts.find_and_process_events(
             &event_id,
             user_id,
-            linked_chunk.events().filter_map(|(_pos, event)| {
+            linked_chunk.revents().filter_map(|(_pos, event)| {
                 // The boundary itself must reach find_and_process_events so it
                 // can reset the counts, even if it is excluded from counting.
                 (event.event_id() == Some(event_id.as_ref()) || event_filter.filter(event))
@@ -718,8 +717,13 @@ pub(crate) async fn compute_unread_counts<T>(
     // even found the latest active receipt! Hand it the receipt event ids we're
     // chasing so the backfill can stop as soon as one of them is loaded.
     if let Some(back_pagination_queue) = back_pagination_queue {
-        let targets =
-            unresolved_receipt_targets(read_receipts).into_iter().map(ToOwned::to_owned).collect();
+        let targets = read_receipts
+            .pending
+            .iter()
+            .cloned()
+            .chain(read_receipts.latest_active.as_ref().map(|receipt| receipt.event_id.clone()))
+            .collect::<HashSet<_>>();
+
         paginate_for_read_receipt(back_pagination_queue, event_filter.room_id(), targets);
     }
 
@@ -801,6 +805,10 @@ fn is_redacted(event: &Raw<AnySyncTimelineEvent>) -> bool {
     )
 }
 
+/// An inline read receipt, as a tuple.
+pub(super) type ReadReceiptTuple<'a> =
+    (&'a OwnedEventId, (&'a ReceiptType, (&'a UserId, &'a Receipt)));
+
 /// A type representing `Option<ReceiptEventContent>`.
 ///
 /// It is useful because it implements [`FromIterator`], similarly to
@@ -813,6 +821,7 @@ impl MaybeReceiptEventContent {
         Self(None)
     }
 
+    #[cfg(test)]
     pub fn into_inner(self) -> Option<ReceiptEventContent> {
         self.0
     }
@@ -832,14 +841,38 @@ impl DerefMut for MaybeReceiptEventContent {
     }
 }
 
-impl FromIterator<(OwnedEventId, Receipts)> for MaybeReceiptEventContent {
+impl<'a> FromIterator<ReadReceiptTuple<'a>> for MaybeReceiptEventContent {
     fn from_iter<T>(iterator: T) -> Self
     where
-        T: IntoIterator<Item = (OwnedEventId, Receipts)>,
+        T: IntoIterator<Item = ReadReceiptTuple<'a>>,
     {
+        let mut default = Self(None);
+
         let mut iterator = iterator.into_iter().peekable();
 
-        Self(if iterator.peek().is_some() { Some(iterator.collect()) } else { None })
+        if iterator.peek().is_some() {
+            default.extend(iterator);
+        }
+
+        default
+    }
+}
+
+impl<'a> Extend<ReadReceiptTuple<'a>> for MaybeReceiptEventContent {
+    fn extend<I>(&mut self, iterator: I)
+    where
+        I: IntoIterator<Item = ReadReceiptTuple<'a>>,
+    {
+        let receipt_event_content =
+            self.get_or_insert_with(|| ReceiptEventContent(BTreeMap::new()));
+
+        for (event_id, (receipt_type, (user_id, receipt))) in iterator {
+            let receipts: &mut Receipts =
+                receipt_event_content.entry(event_id.clone()).or_default();
+            let user_receipts: &mut UserReceipts =
+                receipts.entry(receipt_type.clone()).or_default();
+            user_receipts.insert(user_id.to_owned(), receipt.clone());
+        }
     }
 }
 
@@ -857,7 +890,7 @@ mod tests {
     use ruma::{
         EventId, MilliSecondsSinceUnixEpoch, RoomId, UserId, event_id,
         events::{
-            receipt::{Receipt, ReceiptThread, ReceiptType, UserReceipts},
+            receipt::{Receipt, ReceiptThread, ReceiptType},
             room::{member::MembershipState, message::MessageType},
         },
         owned_event_id,
@@ -866,8 +899,8 @@ mod tests {
     };
 
     use super::{
-        EventFilter, MaybeReceiptEventContent, ReadReceiptsExt as _, Receipts,
-        RoomReadReceiptEventFilter, marks_as_unread, select_best_receipt, stop_on_event_ids,
+        EventFilter, MaybeReceiptEventContent, ReadReceiptsExt as _, RoomReadReceiptEventFilter,
+        marks_as_unread, select_best_receipt, stop_on_event_ids,
     };
     use crate::event_cache::caches::{
         event_linked_chunk::EventLinkedChunk, pagination::BackPaginationOutcome,
@@ -1134,7 +1167,7 @@ mod tests {
         // When provided with no events, we report not finding the event to
         // which the receipt relates.
         let mut receipts = ReadReceipts::default();
-        assert!(receipts.find_and_process_events(ev0, user_id, [].iter()).not());
+        assert!(receipts.find_and_process_events(ev0, user_id, [].iter().rev()).not());
         assert_eq!(receipts.num_unread, 0);
         assert_eq!(receipts.num_notifications, 0);
         assert_eq!(receipts.num_mentions, 0);
@@ -1157,7 +1190,7 @@ mod tests {
         };
         assert!(
             receipts
-                .find_and_process_events(ev0, user_id, [make_event(event_id!("$1"))].iter())
+                .find_and_process_events(ev0, user_id, [make_event(event_id!("$1"))].iter().rev())
                 .not()
         );
         assert_eq!(receipts.num_unread, 42);
@@ -1173,7 +1206,7 @@ mod tests {
             num_mentions: 37,
             ..Default::default()
         };
-        assert!(receipts.find_and_process_events(ev0, user_id, [make_event(ev0)].iter()));
+        assert!(receipts.find_and_process_events(ev0, user_id, [make_event(ev0)].iter().rev()));
         assert_eq!(receipts.num_unread, 0);
         assert_eq!(receipts.num_notifications, 0);
         assert_eq!(receipts.num_mentions, 0);
@@ -1196,7 +1229,8 @@ mod tests {
                         make_event(event_id!("$2")),
                         make_event(event_id!("$3"))
                     ]
-                    .iter(),
+                    .iter()
+                    .rev(),
                 )
                 .not()
         );
@@ -1222,7 +1256,8 @@ mod tests {
                     make_event(event_id!("$2")),
                     make_event(event_id!("$3"))
                 ]
-                .iter(),
+                .iter()
+                .rev(),
             )
         );
         assert_eq!(receipts.num_unread, 2);
@@ -1248,7 +1283,8 @@ mod tests {
                     make_event(event_id!("$2")),
                     make_event(event_id!("$3"))
                 ]
-                .iter(),
+                .iter()
+                .rev(),
             )
         );
         assert_eq!(receipts.num_unread, 2);
@@ -1939,14 +1975,11 @@ mod tests {
     #[test]
     fn test_maybe_receipt_event_content_from_iterator() {
         let maybe: MaybeReceiptEventContent = vec![(
-            event_id!("$ev").to_owned(),
-            Receipts::from([(
-                ReceiptType::Read,
-                UserReceipts::from([(
-                    user_id!("@ali:ce").to_owned(),
-                    Receipt::new(MilliSecondsSinceUnixEpoch::now()),
-                )]),
-            )]),
+            &event_id!("$ev").to_owned(),
+            (
+                &ReceiptType::Read,
+                (user_id!("@ali:ce"), &Receipt::new(MilliSecondsSinceUnixEpoch::now())),
+            ),
         )]
         .into_iter()
         .collect();

@@ -39,7 +39,6 @@ use ruma::{
     },
     room_version_rules::RoomVersionRules,
 };
-use tokio::sync::broadcast::Sender;
 use tracing::{debug, error, instrument, trace};
 
 #[cfg(feature = "e2e-encryption")]
@@ -61,14 +60,14 @@ use super::{
             MaybeReceiptEventContent, ThreadReadReceiptEventFilter,
             add_unthreaded_thread_boundaries, compute_unread_counts,
         },
-        room::{RoomEventCacheLinkedChunkUpdate, RoomEventCacheState},
+        room::RoomEventCacheState,
         subscriber::SubscribersHandle,
     },
     ThreadEventCacheUpdateSender,
 };
 #[cfg(feature = "e2e-encryption")]
 use crate::event_cache::redecryptor;
-use crate::room::WeakRoom;
+use crate::{event_cache::caches::room::LinkedChunkUpdateSender, room::WeakRoom};
 
 pub struct ThreadEventCacheState {
     /// The room owning this thread.
@@ -103,7 +102,7 @@ pub struct ThreadEventCacheState {
     /// during a sync or a back-pagination.
     ///
     /// See also [`super::super::EventCacheInner::linked_chunk_update_sender`].
-    linked_chunk_update_sender: Sender<RoomEventCacheLinkedChunkUpdate>,
+    linked_chunk_update_sender: LinkedChunkUpdateSender,
 
     /// Have we ever waited for a previous-batch-token to come from sync, in the
     /// context of pagination? We do this at most once per room/thread (?), the
@@ -147,7 +146,7 @@ impl ThreadEventCacheState {
         room_version_rules: RoomVersionRules,
         store_guard: EventCacheStoreLockGuard,
         update_sender: ThreadEventCacheUpdateSender,
-        linked_chunk_update_sender: Sender<RoomEventCacheLinkedChunkUpdate>,
+        linked_chunk_update_sender: LinkedChunkUpdateSender,
         pending_redactions: Arc<Mutex<HashMap<OwnedEventId, Event>>>,
     ) -> Result<Self> {
         let linked_chunk_id = LinkedChunkId::Thread(&room_id, &thread_id);
