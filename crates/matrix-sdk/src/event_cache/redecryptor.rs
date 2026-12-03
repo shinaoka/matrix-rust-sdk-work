@@ -1261,14 +1261,20 @@ async fn send_report_and_retry_memory_events(
 ///
 /// For more info see the [module level docs](self).
 pub(crate) struct Redecryptor {
-    _main_task: BackgroundTaskHandle,
-    _collator_task: BackgroundTaskHandle,
+    main_task: BackgroundTaskHandle,
+    collator_task: BackgroundTaskHandle,
 }
 
 impl Redecryptor {
     /// Whether the redecryption background task has finished.
     pub(super) fn is_finished(&self) -> bool {
-        self._main_task.is_finished() || self._collator_task.is_finished()
+        self.main_task.is_finished() || self.collator_task.is_finished()
+    }
+
+    /// Stop the redecryption tasks for good.
+    pub(super) fn abort(&self) {
+        self.main_task.abort();
+        self.collator_task.abort();
     }
 
     /// Create a new [`Redecryptor`].
@@ -1328,7 +1334,7 @@ impl Redecryptor {
             })
             .abort_on_drop();
 
-        Self { _main_task: main_task, _collator_task: collator_task }
+        Self { main_task, collator_task }
     }
 
     /// (Re)-subscribe to the room key stream from the [`OlmMachine`].

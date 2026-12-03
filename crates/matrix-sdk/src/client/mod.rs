@@ -67,7 +67,8 @@ use ruma::{
             knock::knock_room,
             media,
             membership::{join_room_by_id, join_room_by_id_or_alias},
-            presence::set_presence as set_presence_status,
+            presence::{get_presence, set_presence as set_presence_status},
+            reporting::report_user,
             retention::get_retention_configuration,
             room::create_room,
             rtc::{
@@ -995,6 +996,12 @@ impl Client {
         self.send(request).await?;
 
         Ok(())
+    }
+
+    /// Fetch the presence of a user from the homeserver.
+    pub async fn fetch_presence(&self, user_id: &UserId) -> Result<get_presence::v3::Response> {
+        let request = get_presence::v3::Request::new(user_id.to_owned());
+        Ok(self.send(request).await?)
     }
 
     /// Get the current tokens for this session.
@@ -1955,6 +1962,10 @@ impl Client {
 
     /// Log out the current session using the proper authentication API.
     ///
+    /// Once the session is logged out, the background work of the
+    /// [`EventCache`] (automatic back-paginations, redecryption of UTDs, search
+    /// indexing…) is stopped, since it can't make any request anymore.
+    ///
     /// # Errors
     ///
     /// Returns an error if the session is not authenticated or if an error
@@ -1964,10 +1975,15 @@ impl Client {
         match auth_api {
             AuthApi::Matrix(matrix_auth) => {
                 matrix_auth.logout().await?;
-                Ok(())
             }
-            AuthApi::OAuth(oauth) => Ok(oauth.logout().await?),
+            AuthApi::OAuth(oauth) => oauth.logout().await?,
         }
+
+        if let Some(event_cache) = self.event_cache() {
+            event_cache.shut_down();
+        }
+
+        Ok(())
     }
 
     /// Get or upload a sync filter.
@@ -4239,6 +4255,25 @@ impl Client {
         self.base_client().is_user_ignored(user_id).await
     }
 
+    /// Reports a user to the homeserver admins.
+    ///
+    /// # Arguments
+    ///
+    /// - `user_id` - The ID of the user being reported.
+    /// - `reason` - The reason for the user being reported (can be blank).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the user is not found.
+    pub async fn report_user(
+        &self,
+        user_id: &UserId,
+        reason: String,
+    ) -> Result<report_user::v3::Response> {
+        let request = report_user::v3::Request::new(user_id.to_owned(), reason);
+        Ok(self.send(request).await?)
+    }
+
     /// Gets the `max_upload_size` value from the homeserver, getting either a
     /// cached value or with a `/_matrix/client/v1/media/config` request if it's
     /// missing.
@@ -4690,7 +4725,7 @@ pub(crate) mod tests {
         },
         owned_device_id,
         presence::PresenceState,
-        room_alias_id,
+        room_alias_id, user_id,
     };
     use serde_json::json;
     use stream_assert::{assert_next_matches, assert_pending};
@@ -4845,6 +4880,19 @@ pub(crate) mod tests {
             .expect("presence should update");
 
         assert_eq!(client.sync_presence(), PresenceState::Offline);
+    }
+
+    #[async_test]
+    async fn test_fetch_presence_returns_the_users_presence() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let alice = user_id!("@alice:example.org");
+
+        server.mock_get_presence(alice).ok(&PresenceState::Unavailable).expect(1).mount().await;
+
+        let response = client.fetch_presence(alice).await.expect("presence lookup should succeed");
+
+        assert_eq!(response.presence, PresenceState::Unavailable);
     }
 
     #[async_test]

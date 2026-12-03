@@ -1188,6 +1188,12 @@ impl MatrixMockServer {
         self.mock_endpoint(mock, ReportRoomEndpoint)
     }
 
+    /// Creates a prebuilt mock for reporting a user.
+    pub fn mock_report_user(&self) -> MockEndpoint<'_, ReportUserEndpoint> {
+        let mock = Mock::given(method("POST"));
+        self.mock_endpoint(mock, ReportUserEndpoint::default())
+    }
+
     /// Creates a prebuilt mock for the `/_matrix/client/versions` endpoint.
     pub fn mock_versions(&self) -> MockEndpoint<'_, VersionsEndpoint> {
         let mock = Mock::given(method("GET")).and(path_regex(r"^/_matrix/client/versions"));
@@ -2021,6 +2027,14 @@ impl MatrixMockServer {
             .and(path_regex("^/_matrix/client/v3/presence/.*/status$"))
             .and(body_json(body));
         self.mock_endpoint(mock, UpdatePresenceEndpoint)
+    }
+
+    /// Create a prebuilt mock for the endpoint used to get the presence of a
+    /// user.
+    pub fn mock_get_presence(&self, user_id: &UserId) -> MockEndpoint<'_, GetPresenceEndpoint> {
+        let mock = Mock::given(method("GET"))
+            .and(path(format!("/_matrix/client/v3/presence/{user_id}/status")));
+        self.mock_endpoint(mock, GetPresenceEndpoint)
     }
 
     /// Create a prebuilt mock for the endpoint used to discover the MatrixRTC
@@ -4073,6 +4087,34 @@ impl<'a> MockEndpoint<'a, ReportRoomEndpoint> {
     }
 }
 
+/// A prebuilt mock for a `POST /_matrix/client/v3/users/{userId}/report`
+/// request.
+#[derive(Default)]
+pub struct ReportUserEndpoint {
+    unstable_path: bool,
+}
+
+impl<'a> MockEndpoint<'a, ReportUserEndpoint> {
+    /// Expects the unstable MSC4260 path instead of the stable v3 one.
+    pub fn match_unstable_path(mut self) -> Self {
+        self.endpoint.unstable_path = true;
+        self
+    }
+
+    /// Looks for the given reason in the body.
+    pub fn with_reason(self, reason: &str) -> Self {
+        Self { mock: self.mock.and(body_partial_json(json!({ "reason": reason }))), ..self }
+    }
+
+    /// Returns a successful user report request.
+    pub fn ok(mut self) -> MatrixMock<'a> {
+        let prefix = if self.endpoint.unstable_path { "unstable/org.matrix.msc4260" } else { "v3" };
+        self.mock =
+            self.mock.and(path_regex(format!(r"^/_matrix/client/{prefix}/users/[^/]+/report$")));
+        self.ok_empty_json()
+    }
+}
+
 /// A prebuilt mock for `GET /versions` request.
 pub struct VersionsEndpoint {
     versions: Vec<&'static str>,
@@ -6021,6 +6063,16 @@ impl<'a> MockEndpoint<'a, UpdatePresenceEndpoint> {
     /// Returns a successful empty response.
     pub fn ok(self) -> MatrixMock<'a> {
         self.ok_empty_json()
+    }
+}
+
+/// A prebuilt mock for `GET /_matrix/client/v3/presence/{userId}/status`.
+pub struct GetPresenceEndpoint;
+
+impl<'a> MockEndpoint<'a, GetPresenceEndpoint> {
+    /// Returns a successful response with the given presence state.
+    pub fn ok(self, presence: &PresenceState) -> MatrixMock<'a> {
+        self.ok_json(json!({ "presence": presence.as_str() }))
     }
 }
 
