@@ -31,7 +31,6 @@ use std::sync::OnceLock;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::{Arc, Mutex},
-    time::Instant,
 };
 
 pub use call::CallIntentConsensus;
@@ -66,6 +65,7 @@ use ruma::{
         },
     },
     room::RoomType,
+    time::Instant,
 };
 use serde::{Deserialize, Serialize};
 pub use state::{RoomState, RoomStateFilter};
@@ -142,6 +142,7 @@ impl RoomMemberReloadDiagnosticState {
         }
     }
 
+    #[cfg(any(test, feature = "e2e-encryption"))]
     fn snapshot(&self) -> RoomMemberReloadDiagnosticSnapshot {
         RoomMemberReloadDiagnosticSnapshot {
             members_were_synced_before_invalidation: self.members_were_synced_before_invalidation,
@@ -153,6 +154,7 @@ impl RoomMemberReloadDiagnosticState {
     }
 }
 
+#[cfg(any(test, feature = "e2e-encryption"))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct RoomMemberReloadDiagnosticSnapshot {
     pub(crate) members_were_synced_before_invalidation: Option<bool>,

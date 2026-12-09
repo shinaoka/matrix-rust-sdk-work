@@ -35,7 +35,9 @@ use ruma::{
 };
 use tracing::debug;
 
-use super::{Room, RoomMemberReloadDiagnosticSnapshot, RoomMembersMissingReason};
+#[cfg(feature = "e2e-encryption")]
+use super::RoomMemberReloadDiagnosticSnapshot;
+use super::{Room, RoomMembersMissingReason};
 use crate::{
     MinimalRoomMemberEvent, StateStore, StoreError,
     deserialized_responses::{DisplayName, MemberEvent},
@@ -93,6 +95,7 @@ impl Room {
         self.info.read().members_missing_reason
     }
 
+    #[cfg(feature = "e2e-encryption")]
     pub(crate) fn member_reload_diagnostic_snapshot(&self) -> RoomMemberReloadDiagnosticSnapshot {
         let diagnostics =
             self.member_reload_diagnostics.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

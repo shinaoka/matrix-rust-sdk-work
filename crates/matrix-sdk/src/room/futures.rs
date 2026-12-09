@@ -21,7 +21,9 @@ use std::borrow::Borrow;
 use std::{future::IntoFuture, time::Duration};
 
 use eyeball::SharedObservable;
-use matrix_sdk_base::deserialized_responses::{AlgorithmInfo, EncryptionInfo};
+#[cfg(feature = "e2e-encryption")]
+use matrix_sdk_base::deserialized_responses::AlgorithmInfo;
+use matrix_sdk_base::deserialized_responses::EncryptionInfo;
 use matrix_sdk_common::boxed_into_future;
 use mime::Mime;
 #[cfg(feature = "e2e-encryption")]
@@ -420,7 +422,7 @@ async fn prepare_message_like_event<'a>(
     mut event_type: &'a str,
     mut content: Raw<AnyMessageLikeEventContent>,
     transaction_id: Option<OwnedTransactionId>,
-    require_backed_up_session: bool,
+    _require_backed_up_session: bool,
 ) -> Result<PreparedMessageLikeEvent<'a>> {
     room.ensure_room_joined()?;
 
@@ -450,7 +452,7 @@ async fn prepare_message_like_event<'a>(
 
             ensure_room_encryption_ready(room).await?;
 
-            let backed_up_session = if require_backed_up_session {
+            let backed_up_session = if _require_backed_up_session {
                 Some(ensure_room_secure_backup_ready(room).await?)
             } else {
                 None
@@ -471,7 +473,7 @@ async fn prepare_message_like_event<'a>(
             {
                 return Err(Error::SecureBackupRequired);
             }
-            if require_backed_up_session
+            if _require_backed_up_session
                 && !room.client().send_queue().secure_backup_send_is_admitted()
             {
                 return Err(Error::SecureBackupSendAdmissionClosed);
