@@ -14,6 +14,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    env:
+      USE_CODSPEED: ${{ github.repository == 'matrix-org/matrix-rust-sdk' || vars.CODSPEED_ENABLED == 'true' }}
     strategy:
       matrix:
         benchmark:
@@ -94,10 +96,26 @@ jobs:
           bins: cargo-codspeed
 
       - name: Build the benchmark target(s)
+        if: env.USE_CODSPEED == 'true'
         run: cargo codspeed build -p benchmarks --bench ${{ matrix.benchmark }} --features codspeed
 
       - name: Run the benchmarks
+        if: env.USE_CODSPEED == 'true'
         uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c
         with:
           run: cargo codspeed run
           mode: simulation
+
+      # Repositories without a CodSpeed integration can run the same benchmark
+      # groups with Criterion and keep their measurements in GitHub Actions.
+      - name: Run Criterion benchmarks
+        if: env.USE_CODSPEED != 'true'
+        run: cargo bench --locked -p benchmarks --bench ${{ matrix.benchmark }} --features codspeed -- --noplot
+
+      - name: Save Criterion measurements
+        if: env.USE_CODSPEED != 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: criterion-${{ matrix.benchmark }}
+          path: target/criterion/
+          if-no-files-found: error
