@@ -18,6 +18,9 @@
 /// A module for building a [`RoomIndex`]
 pub mod builder;
 mod cursor;
+mod root_refresh;
+#[cfg(test)]
+mod root_refresh_tests;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -171,6 +174,7 @@ pub struct RoomIndex {
     /// which deletes by that key, can reconcile these entries too.
     uncommitted_adds: HashMap<OwnedEventId, OwnedEventId>,
     uncommitted_removes: HashSet<OwnedEventId>,
+    recent_roots: root_refresh::RecentRoots,
 }
 
 impl fmt::Debug for RoomIndex {
@@ -200,6 +204,7 @@ impl RoomIndex {
             room_id: room_id.to_owned(),
             uncommitted_adds: HashMap::new(),
             uncommitted_removes: HashSet::new(),
+            recent_roots: Default::default(),
         }
     }
 
@@ -249,6 +254,7 @@ impl RoomIndex {
     /// operation's own reader is dropped when the operation ends.
     fn commit(&mut self, writer: &mut SearchIndexWriter) -> Result<OpStamp, IndexError> {
         let last_commit_opstamp = writer.commit()?; // TODO: This is blocking. Handle it.
+        self.recent_roots = Default::default();
         self.uncommitted_adds.clear();
         self.uncommitted_removes.clear();
         Ok(last_commit_opstamp)
@@ -502,15 +508,12 @@ impl RoomIndex {
 
     /// Execute [`RoomIndexOperation`] with retry
     fn execute_with_retry(
-        &mut self,
-        writer: &mut SearchIndexWriter,
-        reader: &IndexReader,
-        operation: &RoomIndexOperation,
+        mut execute: impl FnMut() -> Result<(), IndexError>,
         retries: usize,
     ) -> Result<(), IndexError> {
         let mut num_tries = 0;
 
-        while let Err(err) = self.execute_impl(writer, reader, operation) {
+        while let Err(err) = execute() {
             if num_tries == retries {
                 return Err(err);
             }
@@ -555,10 +558,16 @@ impl RoomIndex {
     ///
     /// Prefer [`RoomIndex::bulk_execute`] for multiple operations.
     pub fn execute(&mut self, operation: RoomIndexOperation) -> Result<(), IndexError> {
+        if let Some(root) = operation.canonical_root() {
+            return self.refresh_roots(std::iter::once(root), false);
+        }
         let mut writer = self.writer()?;
         let reader = self.reader()?;
         let rollback = self.begin_batch();
-        let result = match self.execute_with_retry(&mut writer, &reader, &operation, 5) {
+        let result = match Self::execute_with_retry(
+            || self.execute_impl(&mut writer, &reader, &operation),
+            5,
+        ) {
             Ok(()) => self.commit_batch(&mut writer).map(|_| ()),
             Err(err) => Err(err),
         };
@@ -598,6 +607,12 @@ impl RoomIndex {
     /// Waits for background merge threads to prevent racing with subsequent
     /// calls.
     pub fn bulk_execute(&mut self, operations: Vec<RoomIndexOperation>) -> Result<(), IndexError> {
+        if !operations.is_empty() && operations.iter().all(|op| op.canonical_root().is_some()) {
+            return self.refresh_roots(
+                operations.iter().filter_map(RoomIndexOperation::canonical_root),
+                true,
+            );
+        }
         let mut writer = self.writer()?;
         let reader = self.reader()?;
         let rollback = self.begin_batch();
@@ -606,7 +621,9 @@ impl RoomIndex {
 
         let mut result = Ok(());
         while let Some(ref operation) = next_operation {
-            if let Err(err) = self.execute_with_retry(&mut writer, &reader, operation, 5) {
+            if let Err(err) =
+                Self::execute_with_retry(|| self.execute_impl(&mut writer, &reader, operation), 5)
+            {
                 result = Err(err);
                 break;
             }

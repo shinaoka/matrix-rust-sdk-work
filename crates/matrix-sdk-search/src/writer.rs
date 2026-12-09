@@ -49,6 +49,13 @@ impl SearchIndexWriter {
         Ok(self.last_commit_opstamp)
     }
 
+    pub(crate) fn commit_with_payload(&mut self, payload: &str) -> Result<(), TantivyError> {
+        let mut commit = self.inner.prepare_commit()?;
+        commit.set_payload(payload);
+        self.last_commit_opstamp = commit.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn wait_merging_threads(self) -> Result<(), TantivyError> {
         self.inner.wait_merging_threads()
     }
