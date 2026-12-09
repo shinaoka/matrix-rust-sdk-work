@@ -412,7 +412,7 @@ async fn test_sync_service_offline_mode_reconnects_with_revoked_token() {
         sync_service.start().await;
 
         assert_next_matches!(states, State::Running);
-        assert_next_matches_with_timeout!(states, 2000, State::Offline);
+        assert_next_matches_with_timeout!(states, 2000, State::Offline(_));
     }
 
     // Revoke access token.

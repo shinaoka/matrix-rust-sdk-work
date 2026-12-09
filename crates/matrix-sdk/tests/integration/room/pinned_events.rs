@@ -420,10 +420,10 @@ async fn test_pinned_events_dont_include_thread_responses() {
 /// then shows an empty pinned list until the server replays it.
 #[async_test]
 async fn test_deduplicated_pinned_sync_writes_a_removal_with_its_replacement() {
-    let room_id = room_id!("!galette-pinned-2011:saucisse.bzh");
+    let room_id: &ruma::RoomId = TestRoom::Default.into();
     let pinned_event_id = event_id!("$pinned_event");
 
-    let f = EventFactory::new().room(room_id).sender(user_id!("@alice:example.org"));
+    let f = EventFactory::new().default_room().sender(User::Alice);
 
     let pinned_event = f.text_msg("I'm pinned!").event_id(pinned_event_id).into_event();
     let reaction = f.reaction(pinned_event_id, "ok").event_id(event_id!("$reaction")).into_event();
