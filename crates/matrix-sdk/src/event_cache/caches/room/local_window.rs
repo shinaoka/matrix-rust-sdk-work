@@ -161,7 +161,7 @@ mod tests {
             }
 
             chunk.push_events(events.iter().map(|event_id| {
-                factory.text_msg("hello").event_id(&EventId::parse(*event_id).unwrap()).into_event()
+                factory.text_msg("hello").event_id(EventId::parse(*event_id).unwrap()).into_event()
             }));
         }
 

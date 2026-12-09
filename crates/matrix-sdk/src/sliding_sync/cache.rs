@@ -4,12 +4,15 @@
 //! same cache. It helps to define what it sometimes called a “cold start”, or a
 //!  “fast start”.
 
+#[cfg(feature = "e2e-encryption")]
 use std::collections::BTreeMap;
 
 use matrix_sdk_base::{StateStore, StoreError};
 use matrix_sdk_common::timer;
-use ruma::{OwnedRoomId, UserId, api::client::sync::sync_events::msc4186 as http};
-use tracing::{info, trace, warn};
+use ruma::UserId;
+#[cfg(feature = "e2e-encryption")]
+use ruma::{OwnedRoomId, api::client::sync::sync_events::msc4186 as http};
+use tracing::{trace, warn};
 
 use super::{FrozenSlidingSyncList, SlidingSync, SlidingSyncPositionMarkers};
 #[cfg(doc)]
@@ -163,10 +166,12 @@ pub(super) async fn restore_sliding_sync_list(
 pub(super) struct RestoredFields {
     pub to_device_token: Option<String>,
     pub pos: Option<String>,
+    #[cfg(feature = "e2e-encryption")]
     pub room_subscriptions: BTreeMap<OwnedRoomId, http::request::RoomSubscription>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "e2e-encryption"))]
 enum ToDeviceTokenFormat {
     Absent,
     Sliding,
@@ -183,6 +188,7 @@ enum ToDeviceTokenFormat {
 /// `/sync` loop (Koushi before issue #412) may still have such a token in its
 /// crypto store. Any other token is opaque and is passed through unchanged,
 /// because token formats are an implementation detail of the server.
+#[cfg(any(test, feature = "e2e-encryption"))]
 fn is_classic_sync_token(token: &str) -> bool {
     let Some(rest) = token.strip_prefix('s') else {
         return false;
@@ -207,6 +213,7 @@ fn is_classic_sync_token(token: &str) -> bool {
     segments_after_first > 0
 }
 
+#[cfg(any(test, feature = "e2e-encryption"))]
 fn classify_to_device_token(token: Option<String>) -> (Option<String>, ToDeviceTokenFormat) {
     match token {
         None => (None, ToDeviceTokenFormat::Absent),
@@ -259,7 +266,7 @@ pub(super) async fn restore_sliding_sync_state(
                 ToDeviceTokenFormat::Sliding => {
                     trace!("Restored a Sliding Sync to-device token from the crypto store")
                 }
-                ToDeviceTokenFormat::Legacy => info!(
+                ToDeviceTokenFormat::Legacy => tracing::info!(
                     to_device_token_format = "legacy",
                     legacy_to_device_token_migration_applied = true,
                     "Ignored a classic-sync token before a Sliding Sync request"

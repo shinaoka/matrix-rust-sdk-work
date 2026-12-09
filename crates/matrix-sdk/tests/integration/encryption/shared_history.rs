@@ -593,7 +593,7 @@ async fn test_invite_acceptance_is_recorded_when_sync_sees_the_join_first() {
         .respond_with(
             wiremock::ResponseTemplate::new(200)
                 .set_body_json(serde_json::json!({ "room_id": room_id }))
-                .set_delay(std::time::Duration::from_secs(3)),
+                .set_delay(Duration::from_secs(3)),
         )
         .mock_once()
         .mount()
@@ -602,7 +602,7 @@ async fn test_invite_acceptance_is_recorded_when_sync_sees_the_join_first() {
 
     // Wait until the join request is on the wire, then let a sync deliver the
     // joined room before the response arrives.
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    timeout(Duration::from_secs(10), async {
         while !matrix_mock_server
             .server()
             .received_requests()
@@ -611,7 +611,7 @@ async fn test_invite_acceptance_is_recorded_when_sync_sees_the_join_first() {
             .iter()
             .any(|request| request.url.path().ends_with("/join"))
         {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -625,7 +625,7 @@ async fn test_invite_acceptance_is_recorded_when_sync_sees_the_join_first() {
     assert_eq!(client.get_room(room_id).unwrap().state(), matrix_sdk::RoomState::Joined);
     assert!(!join.is_finished(), "the sync must be processed while the join is in flight");
 
-    tokio::time::timeout(std::time::Duration::from_secs(10), join)
+    timeout(Duration::from_secs(10), join)
         .await
         .expect("the join should complete")
         .unwrap()

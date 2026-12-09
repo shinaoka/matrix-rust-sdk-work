@@ -34,8 +34,8 @@ use tokio::sync::{
 use tracing::debug;
 
 use self::{
-    read_receipts::MaybeReceiptEventContent,
-    room::RoomEventCacheUpdate, subscriber::AutoShrinkMessage, thread::ThreadEventCacheUpdate,
+    read_receipts::MaybeReceiptEventContent, room::RoomEventCacheUpdate,
+    subscriber::AutoShrinkMessage, thread::ThreadEventCacheUpdate,
 };
 use super::{
     EventCacheError, EventsOrigin, Result, back_pagination_queue::BackPaginationQueue, states,
@@ -418,13 +418,13 @@ impl Caches {
                 // events.
                 let has_new_timeline_events = timeline.events.is_empty().not();
 
+                let thread = self.thread(thread_id).await?;
                 if has_new_timeline_events.not() && read_receipts.is_none() {
-                    // There are no timeline or own read receipt updates, so
-                    // there is nothing to do.
+                    // The aggregator selected this thread because a pending
+                    // receipt target just appeared in the room timeline.
+                    thread.refresh_read_receipts().await?;
                     continue;
                 }
-
-                let thread = self.thread(thread_id).await?;
                 thread.handle_joined_room_update(timeline, read_receipts).await?;
 
                 if has_new_timeline_events {
@@ -553,12 +553,7 @@ impl Caches {
         let threads = self.threads.read().await.values().cloned().collect::<Vec<_>>();
         for thread in threads {
             if !thread.read_receipts().await?.pending.is_empty() {
-                thread
-                    .handle_joined_room_update(
-                        Default::default(),
-                        MaybeReceiptEventContent::none(),
-                    )
-                    .await?;
+                thread.refresh_read_receipts().await?;
             }
         }
         Ok(())

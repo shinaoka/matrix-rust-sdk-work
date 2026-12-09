@@ -21,7 +21,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     ops::Deref,
-    time::Instant,
 };
 
 use eyeball::{SharedObservable, Subscriber};
@@ -45,6 +44,8 @@ use ruma::DeviceId;
 use ruma::MilliSecondsSinceUnixEpoch;
 #[cfg(feature = "e2e-encryption")]
 use ruma::events::room::{history_visibility::HistoryVisibility, member::MembershipState};
+#[cfg(feature = "e2e-encryption")]
+use ruma::time::Instant;
 use ruma::{
     OwnedRoomId, OwnedUserId, RoomId, UserId,
     api::client::{self as api, sync::sync_events::msc4186},
@@ -984,7 +985,7 @@ impl BaseClient {
         room_id: &RoomId,
         request: &api::membership::get_member_events::v3::Request,
         response: &api::membership::get_member_events::v3::Response,
-        request_elapsed_ms: Option<u64>,
+        _request_elapsed_ms: Option<u64>,
     ) -> Result<()> {
         if request.membership.is_some() || request.not_membership.is_some() || request.at.is_some()
         {
@@ -1000,7 +1001,9 @@ impl BaseClient {
             return Ok(());
         };
 
+        #[cfg(feature = "e2e-encryption")]
         let processing_started = Instant::now();
+        #[cfg(feature = "e2e-encryption")]
         let member_reload_diagnostic = room.member_reload_diagnostic_snapshot();
 
         #[cfg(feature = "e2e-encryption")]
@@ -1120,7 +1123,7 @@ impl BaseClient {
                     .members_were_synced_before_invalidation,
                 invalidation_count: member_reload_diagnostic.invalidation_count,
                 invalidation_age_ms: member_reload_diagnostic.invalidation_age_ms,
-                request_elapsed_ms,
+                request_elapsed_ms: _request_elapsed_ms,
                 response_member_count: response.chunk.len(),
                 processing_elapsed_ms: processing_started
                     .elapsed()
