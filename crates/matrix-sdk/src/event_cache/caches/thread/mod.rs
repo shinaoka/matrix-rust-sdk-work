@@ -281,7 +281,8 @@ impl ThreadEventCache {
         timeline: Timeline,
         read_receipts: MaybeReceiptEventContent,
     ) -> Result<()> {
-        // Empty updates can resolve a stored receipt whose room target just arrived.
+        // Empty updates can resolve a stored receipt whose room target just
+        // arrived.
         trace!("adding new events");
 
         let mut state = self.inner.state.write().await?;

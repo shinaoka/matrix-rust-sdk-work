@@ -1082,7 +1082,8 @@ mod tests {
     use matrix_sdk::{SlidingSyncMode, ThreadingSupport, test_utils::mocks::MatrixMockServer};
     use matrix_sdk_test::{TestError, async_test};
     use ruma::{
-        api::client::sync::sync_events::msc4186, assign, events::StateEventType, room_id, uint, user_id,
+        api::client::sync::sync_events::msc4186, assign, events::StateEventType, room_id, uint,
+        user_id,
     };
     use serde_json::Value;
     use wiremock::ResponseTemplate;

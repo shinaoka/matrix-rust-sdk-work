@@ -6,11 +6,11 @@ use std::{ops::Not, sync::Arc, time::Duration};
 
 use eyeball_im::VectorDiff;
 use imbl::Vector;
-use matrix_sdk::linked_chunk::OwnedLinkedChunkId;
 use matrix_sdk::{
     Client, ThreadingSupport, assert_let_timeout,
     deserialized_responses::TimelineEvent,
     event_cache::{RoomEventCacheUpdate, Subscriber, ThreadEventCacheUpdate, TimelineVectorDiffs},
+    linked_chunk::OwnedLinkedChunkId,
     sleep::sleep,
     store::StoreConfig,
     test_utils::{
@@ -547,7 +547,8 @@ async fn test_deduplicated_thread_sync_writes_a_removal_with_its_replacement() {
     let events = wait_for_initial_events(events, &mut thread_stream).await;
     assert_eq!(events.len(), 2);
 
-    // Round one: re-deliver the in-memory `$second_reply` along with a new reply.
+    // Round one: re-deliver the in-memory `$second_reply` along with a new
+    // reply.
     let writes_before = event_cache_store.recorded_writes().len();
     server
         .sync_room(
@@ -572,8 +573,8 @@ async fn test_deduplicated_thread_sync_writes_a_removal_with_its_replacement() {
         thread_chunk,
     );
 
-    // Round two: a limited sync unloads the chunk holding `$second_reply`, so the
-    // store owns the only copy of it.
+    // Round two: a limited sync unloads the chunk holding `$second_reply`, so
+    // the store owns the only copy of it.
     server
         .sync_room(
             &client,

@@ -86,7 +86,8 @@ async fn test_unthreaded_receipts_cover_threads_without_reading_later_replies() 
                 }
             );
 
-            // A previously unknown outside target can arrive without another receipt.
+            // A previously unknown outside target can arrive without another
+            // receipt.
             if target == event_id!("$missing") {
                 let mut info_updates = thread.subscribe_to_thread_info().await.unwrap();
                 server

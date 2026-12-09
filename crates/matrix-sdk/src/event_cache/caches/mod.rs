@@ -34,8 +34,8 @@ use tokio::sync::{
 use tracing::debug;
 
 use self::{
-    read_receipts::MaybeReceiptEventContent,
-    room::RoomEventCacheUpdate, subscriber::AutoShrinkMessage, thread::ThreadEventCacheUpdate,
+    read_receipts::MaybeReceiptEventContent, room::RoomEventCacheUpdate,
+    subscriber::AutoShrinkMessage, thread::ThreadEventCacheUpdate,
 };
 use super::{
     EventCacheError, EventsOrigin, Result, back_pagination_queue::BackPaginationQueue, states,
@@ -554,10 +554,7 @@ impl Caches {
         for thread in threads {
             if !thread.read_receipts().await?.pending.is_empty() {
                 thread
-                    .handle_joined_room_update(
-                        Default::default(),
-                        MaybeReceiptEventContent::none(),
-                    )
+                    .handle_joined_room_update(Default::default(), MaybeReceiptEventContent::none())
                     .await?;
             }
         }

@@ -88,7 +88,8 @@ async fn test_room_history_resolves_thread_receipt_without_reading_later_reply()
         while updates.try_recv().is_ok() {}
         let mut info_updates = thread.subscribe_to_thread_info().await.unwrap();
 
-        // Only room pagination reveals the receipt target, between reply2 and reply3.
+        // Only room pagination reveals the receipt target, between reply2 and
+        // reply3.
         server
             .mock_room_messages()
             .match_limit(20)

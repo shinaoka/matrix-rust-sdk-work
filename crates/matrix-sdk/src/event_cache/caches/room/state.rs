@@ -137,9 +137,10 @@ pub struct RoomEventCacheState {
     back_pagination_queue: Option<BackPaginationQueue>,
 
     /// Removals of events that live only in the store, flushed ahead of the
-    /// linked chunk queue by the next [`StateLockWriteGuard::propagate_changes`]
-    /// so they are written together with the items pushed after them (#2011).
-    /// Only safe because removals precede pushes in the store.
+    /// linked chunk queue by the next
+    /// [`StateLockWriteGuard::propagate_changes`] so they are written
+    /// together with the items pushed after them (#2011). Only safe because
+    /// removals precede pushes in the store.
     pending_store_only_updates: Vec<Update<Event, Gap>>,
 }
 
