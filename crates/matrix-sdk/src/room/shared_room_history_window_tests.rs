@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::{Duration, SystemTime};
-
 use matrix_sdk_base::crypto::store::types::RoomPendingKeyBundleDetails;
-use ruma::{MilliSecondsSinceUnixEpoch, room_id, user_id};
+use ruma::{
+    MilliSecondsSinceUnixEpoch, room_id,
+    time::{Duration, SystemTime},
+    user_id,
+};
 
 use super::should_process_room_pending_key_bundle_details_at;
 
