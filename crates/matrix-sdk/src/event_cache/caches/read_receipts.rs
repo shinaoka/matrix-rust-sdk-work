@@ -1461,7 +1461,7 @@ mod tests {
                 .text_msg("* mention")
                 .event_id(event_id!("$edit"))
                 .sender(if own_edit { own } else { User::Alice.into() })
-                .edit(&EventId::parse(target).unwrap(), MessageType::text_plain("mention").into())
+                .edit(EventId::parse(target).unwrap(), MessageType::text_plain("mention").into())
                 .into_event();
             edit.set_push_actions(vec![
                 Action::Notify,
