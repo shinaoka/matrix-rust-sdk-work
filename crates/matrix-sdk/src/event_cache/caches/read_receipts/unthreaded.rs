@@ -54,7 +54,8 @@ pub(in crate::event_cache::caches) async fn add_unthreaded_thread_boundaries(
         if thread_ids.contains(&target.as_ref()) {
             receipts.pending.push(target);
         } else {
-            // Retain unresolved outside targets so their later arrival wakes the thread.
+            // Retain unresolved outside targets so their later arrival wakes
+            // the thread.
             receipts.pending.push(target.clone());
             outside_targets.push(target);
         }

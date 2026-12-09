@@ -12,7 +12,9 @@
 // See the License for that specific language governing permissions and
 // limitations under the License.
 
-use std::{cmp::Reverse, collections::BTreeSet, fmt, future::ready, ops::Deref, pin::pin, sync::Arc};
+use std::{
+    cmp::Reverse, collections::BTreeSet, fmt, future::ready, ops::Deref, pin::pin, sync::Arc,
+};
 
 use async_cell::sync::AsyncCell;
 use async_rx::StreamExt as _;

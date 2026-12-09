@@ -166,9 +166,10 @@ impl LoginBuilder {
     /// By default the request uses [`RequestConfig::short_retry()`], so a
     /// transient failure (including a rate limit) is retried a few times. When
     /// the server asks the client to wait a long time (for example
-    /// `M_LIMIT_EXCEEDED` with a large `retry_after_ms`), those retries can hide
-    /// the refusal from the caller for many minutes. Pass a configuration with
-    /// retries disabled to receive the server's typed error immediately.
+    /// `M_LIMIT_EXCEEDED` with a large `retry_after_ms`), those retries can
+    /// hide the refusal from the caller for many minutes. Pass a
+    /// configuration with retries disabled to receive the server's typed
+    /// error immediately.
     pub fn request_config(mut self, config: RequestConfig) -> Self {
         self.request_config = Some(config);
         self

@@ -128,7 +128,7 @@ pub(crate) struct IdentityManager {
     /// `get_x509_signature_upload_request` is first called, or when we receive
     /// a master signing key from a `/keys/query` request.
     #[cfg(feature = "experimental-x509-identity-verification")]
-    x509_signature_upload_request: Arc<Mutex<X509SignatureUploadRequest>>,
+    x509_signature_upload_request: Arc<AsyncMutex<X509SignatureUploadRequest>>,
 }
 
 #[cfg(test)]
@@ -230,7 +230,7 @@ impl IdentityManager {
             #[cfg(test)]
             pre_key_query_response_gate_pause: Default::default(),
             #[cfg(feature = "experimental-x509-identity-verification")]
-            x509_signature_upload_request: Arc::new(Mutex::new(
+            x509_signature_upload_request: Arc::new(AsyncMutex::new(
                 X509SignatureUploadRequest::Unknown,
             )),
         }

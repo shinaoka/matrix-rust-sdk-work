@@ -6,7 +6,7 @@ use wiremock::{
     matchers::{header, method, path_regex, query_param},
 };
 
-use super::*;
+use super::{validation_tests::full, *};
 use crate::test_utils::mocks::MatrixMockServer;
 
 pub(super) async fn fixture() -> (MatrixMockServer, Client, OwnedRoomId) {
@@ -15,9 +15,6 @@ pub(super) async fn fixture() -> (MatrixMockServer, Client, OwnedRoomId) {
     let id = room_id!("!repair:localhost").to_owned();
     server.sync_joined_room(&client, &id).await;
     (server, client, id)
-}
-pub(super) fn full(room: &OwnedRoomId, kind: &str, content: Value, id: &str) -> Value {
-    json!({"room_id":room,"type":kind,"state_key":"","event_id":id,"sender":"@example:localhost","origin_server_ts":1,"content":content})
 }
 pub(super) fn response(room: &OwnedRoomId, kinds: &[&str]) -> v5::Response {
     let mut response = v5::Response::new("repair-pos".into());
@@ -209,49 +206,6 @@ async fn malformed_or_failed_repairs_preserve_original_response_and_other_succes
     );
     client.process_sliding_sync_test_helper(&response, &requested()).await.unwrap();
     assert_eq!(client.get_room(&room).unwrap().topic().as_deref(), Some("authoritative"));
-}
-
-#[tokio::test]
-async fn validation_rejects_wrong_scope_content_missing_id_and_oversize() {
-    let (_server, _client, room) = fixture().await;
-    let candidate = Candidate { room: room.clone(), kind: StateEventType::RoomTopic };
-    let valid = full(&room, "m.room.topic", json!({"topic":"current"}), "$valid:localhost");
-    for invalid in [
-        {
-            let mut v = valid.clone();
-            v["room_id"] = json!("!other:localhost");
-            v
-        },
-        {
-            let mut v = valid.clone();
-            v["type"] = json!("m.room.name");
-            v
-        },
-        {
-            let mut v = valid.clone();
-            v["state_key"] = json!("other");
-            v
-        },
-        {
-            let mut v = valid.clone();
-            v.as_object_mut().unwrap().remove("event_id");
-            v
-        },
-        {
-            let mut v = valid.clone();
-            v["content"] = json!({"topic":12});
-            v
-        },
-        full(
-            &room,
-            "m.room.topic",
-            json!({"topic":"x".repeat(MAX_EVENT_BYTES)}),
-            "$oversize:localhost",
-        ),
-    ] {
-        assert!(validated(Raw::new(&invalid).unwrap().cast_unchecked(), &candidate).is_none());
-    }
-    assert!(validated(Raw::new(&valid).unwrap().cast_unchecked(), &candidate).is_some());
 }
 
 #[tokio::test]

@@ -39,6 +39,9 @@ use super::{
     EventCacheStore, EventCacheStoreError, MemoryStore, Result,
 };
 
+/// The linked chunk and updates of each store transaction, in write order.
+type RecordedWrites = Arc<Mutex<Vec<(OwnedLinkedChunkId, Vec<Update<Event, Gap>>)>>>;
+
 /// A [`MemoryStore`] where we can control which operations succeed or fail.
 ///
 /// This is meant for tests that need to control when, or whether, the event
@@ -48,9 +51,6 @@ use super::{
 /// Only [`EventCacheStore::handle_linked_chunk_updates`] and
 /// [`EventCacheStore::load_last_chunk`] are affected. All the other methods are
 /// forwarded to the inner [`MemoryStore`] as is.
-/// The linked chunk and updates of each store transaction, in write order.
-type RecordedWrites = Arc<Mutex<Vec<(OwnedLinkedChunkId, Vec<Update<Event, Gap>>)>>>;
-
 #[derive(Debug, Clone, Default)]
 pub struct ControlledMemoryStore {
     inner: MemoryStore,

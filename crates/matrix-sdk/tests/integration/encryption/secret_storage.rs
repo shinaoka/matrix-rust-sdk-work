@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use assert_matches::assert_matches;
 use matrix_sdk::{
@@ -598,12 +601,39 @@ async fn test_restore_cross_signing_from_secret_store() {
         .mount(&server)
         .await;
 
+    // A new device recovering before its first sync has no published keys.
+    // A homeserver rejects signatures for a device until those keys exist.
+    let published = Arc::new(AtomicBool::new(false));
+    let on_upload = published.clone();
+    Mock::given(method("POST"))
+        .and(path("_matrix/client/r0/keys/upload"))
+        .respond_with(move |request: &wiremock::Request| {
+            let upload = request.body_json::<serde_json::Value>().unwrap();
+            assert!(upload.get("one_time_keys").is_none());
+            assert!(upload.get("fallback_keys").is_none());
+            assert_eq!(upload["device_keys"]["device_id"], "DEVICEID");
+            assert!(
+                upload["device_keys"]["signatures"][user_id.as_str()]["ed25519:DEVICEID"]
+                    .is_string()
+            );
+            on_upload.store(true, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({ "one_time_key_counts": {} }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
     Mock::given(method("POST"))
         .and(path("_matrix/client/unstable/keys/signatures/upload"))
         .and(header("authorization", "Bearer 1234"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "failures": {}
-        })))
+        .respond_with(move |_: &wiremock::Request| {
+            let failures = if published.load(Ordering::SeqCst) {
+                json!({})
+            } else {
+                json!({ user_id: { "DEVICEID": { "status": 404, "errcode": "M_NOT_FOUND", "message": "Unknown device" } } })
+            };
+            ResponseTemplate::new(200).set_body_json(json!({ "failures": failures }))
+        })
         .expect(1)
         .named("signatures upload POST")
         .mount(&server)

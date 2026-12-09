@@ -18,6 +18,7 @@ use matrix_sdk_base::crypto::{
     CrossSigningKeyExport, secret_storage::SecretStorageKey, types::DeviceKeys,
 };
 use ruma::{
+    api::client::keys::upload_keys,
     events::{
         GlobalAccountDataEventType, secret::request::SecretName,
         secret_storage::secret::SecretEventContent,
@@ -449,7 +450,13 @@ impl SecretStore {
         // otherwise we would risk importing some stale cross-signing keys
         // leftover in the secret store.
         let (request_id, request) = olm_machine.query_keys_for_users([olm_machine.user_id()]);
-        self.client.keys_query(&request_id, request.device_keys).await?;
+        let own_device_is_published = self
+            .client
+            .keys_query(&request_id, request.device_keys)
+            .await?
+            .device_keys
+            .get(olm_machine.user_id())
+            .is_some_and(|devices| devices.contains_key(olm_machine.device_id()));
 
         // Let's now try to import our private cross-signing keys.
         let status = olm_machine
@@ -468,6 +475,15 @@ impl SecretStore {
             // be used to verify our own device so other devices and user
             // identities trust it if the trust our user identity.
             if let Some(own_device) = self.client.encryption().get_own_device().await? {
+                if !own_device_is_published {
+                    // Recovery may run before the first sync. A homeserver can
+                    // only attach a signature to a device it already knows.
+                    // Publish just our long-lived device keys so a concurrent
+                    // sync retains ownership of one-time and fallback keys.
+                    let mut request = upload_keys::v3::Request::new();
+                    request.device_keys = Some(own_device.as_device_keys().to_raw());
+                    self.client.send(request).await.map_err(crate::Error::from)?;
+                }
                 let upload_diagnostics = own_device.verify_with_diagnostics().await?;
 
                 // Another /keys/query request to ensure that the signatures we

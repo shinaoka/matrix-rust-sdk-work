@@ -1082,7 +1082,8 @@ mod tests {
     use matrix_sdk::{SlidingSyncMode, ThreadingSupport, test_utils::mocks::MatrixMockServer};
     use matrix_sdk_test::{TestError, async_test};
     use ruma::{
-        api::client::sync::sync_events::msc4186, assign, events::StateEventType, room_id, uint, user_id,
+        api::client::sync::sync_events::msc4186, assign, events::StateEventType, room_id, uint,
+        user_id,
     };
     use serde_json::Value;
     use wiremock::ResponseTemplate;
@@ -1932,7 +1933,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_rooms_request_matches_element_x_26_07_28() -> Result<(), TestError> {
+    async fn all_rooms_request_matches_element_x_26_07_28_and_upstream_additions()
+    -> Result<(), TestError> {
         let server = MatrixMockServer::new().await;
         server.mock_versions().with_thread_subscriptions().ok().up_to_n_times(3).mount().await;
         let client = server
@@ -2005,6 +2007,8 @@ mod tests {
                 ["m.space.child", "*"],
                 ["org.matrix.msc3672.beacon_info", "*"],
                 ["org.matrix.msc1763.retention", ""],
+                // Upstream SDK #7497 also requests every room/space image pack.
+                ["m.room.image_pack", "*"],
             ])
         );
 

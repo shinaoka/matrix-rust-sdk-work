@@ -481,7 +481,14 @@ impl<P: RoomDataProvider> TimelineController<P> {
 
         let (gap_repair_projection_tx, _) = watch::channel(None);
 
-        Ok(Self { state, focus, room_data_provider, settings, gap_repair_projection_tx, fully_read_event_id })
+        Ok(Self {
+            state,
+            focus,
+            room_data_provider,
+            settings,
+            gap_repair_projection_tx,
+            fully_read_event_id,
+        })
     }
 
     /// Finish one raw gap-repair publication at the observable UI boundary.

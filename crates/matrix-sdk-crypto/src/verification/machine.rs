@@ -24,8 +24,8 @@ use std::{
     },
 };
 
-use futures_util::{StreamExt, stream};
-use matrix_sdk_common::locks::RwLock as StdRwLock;
+use futures_util::stream;
+use matrix_sdk_common::{locks::RwLock as StdRwLock, stream::StreamExt};
 use ruma::{
     DeviceId, EventId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedRoomId, OwnedTransactionId,
     OwnedUserId, RoomId, SecondsSinceUnixEpoch, TransactionId, UInt, UserId,
@@ -39,7 +39,7 @@ use ruma::{
     uint,
 };
 use tokio::sync::{Mutex, watch};
-use tracing::{Span, debug, info, instrument, trace, warn};
+use tracing::{debug, info, instrument, trace, warn};
 
 use super::{
     FlowId, Verification, VerificationResult, VerificationStore,
@@ -834,7 +834,7 @@ impl VerificationMachine {
         &self.store.account.device_id
     }
 
-    #[instrument(skip(self), fields(flow_id))]
+    #[instrument(skip_all)]
     pub(crate) fn request_to_device_verification(
         &self,
         user_id: &UserId,
@@ -842,7 +842,6 @@ impl VerificationMachine {
         methods: Option<Vec<VerificationMethod>>,
     ) -> (VerificationRequest, OutgoingVerificationRequest) {
         let flow_id = FlowId::from(TransactionId::new());
-        Span::current().record("flow_id", flow_id.as_str());
 
         info!("Creating new to-device VerificationRequest to track sent to-device message");
 
@@ -862,7 +861,7 @@ impl VerificationMachine {
         (verification, request.into())
     }
 
-    #[instrument(skip_all, fields(other_user_id=?identity.user_id(), flow_id, methods))]
+    #[instrument(skip_all)]
     pub fn request_verification(
         &self,
         identity: &OtherUserIdentityData,
@@ -871,9 +870,8 @@ impl VerificationMachine {
         methods: Option<Vec<VerificationMethod>>,
     ) -> VerificationRequest {
         let flow_id = FlowId::InRoom(room_id.to_owned(), request_event_id.to_owned());
-        Span::current().record("flow_id", flow_id.as_str());
 
-        info!("Creating new in-room VerificationRequest to track sent event {request_event_id}");
+        info!("Creating new in-room VerificationRequest to track sent event");
 
         let request = VerificationRequest::new(
             self.verifications.clone(),
