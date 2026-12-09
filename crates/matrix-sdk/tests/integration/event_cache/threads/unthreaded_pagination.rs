@@ -61,7 +61,7 @@ async fn test_room_history_resolves_thread_receipt_without_reading_later_reply()
                     .add_timeline_event(f.text_msg("tail").event_id(event_id!("$tail"))),
             )
             .await;
-        while updates.try_recv().is_ok() {}
+        let mut info_updates = thread.subscribe_to_thread_info().await.unwrap();
         server
             .sync_room(
                 &client,
@@ -72,8 +72,9 @@ async fn test_room_history_resolves_thread_receipt_without_reading_later_reply()
                 ),
             )
             .await;
-        assert_let_timeout!(Ok(_) = updates.recv());
-        assert_eq!(thread.num_unread_messages().await.unwrap(), 2);
+        assert_let_timeout!(Some(info) = info_updates.next());
+        assert!(info.read_receipts.pending.iter().any(|id| id == target));
+        assert_eq!(info.read_receipts.num_unread, 2);
         while updates.try_recv().is_ok() {}
         server
             .sync_room(

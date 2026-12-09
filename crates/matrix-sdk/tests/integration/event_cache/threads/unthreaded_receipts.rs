@@ -102,25 +102,37 @@ async fn test_unthreaded_receipts_cover_threads_without_reading_later_replies() 
                 assert_eq!(thread.num_unread_messages().await.unwrap(), 0);
             }
 
-            // Receipt-only updates must reach an already loaded thread too.
+            // Leave an unread reply even when resolving the missing target
+            // above already covered the entire thread.
+            let last = event_id!("$final");
             while updates.try_recv().is_ok() {}
+            server
+                .sync_room(
+                    &client,
+                    JoinedRoomBuilder::new(room_id).add_timeline_event(
+                        f.text_msg("final").event_id(last).in_thread(root, root),
+                    ),
+                )
+                .await;
+            assert_let_timeout!(Ok(_) = updates.recv());
+            assert!(thread.num_unread_messages().await.unwrap() > 0);
+
+            // A receipt-only sync updates thread info without adding a
+            // timeline event.
+            let mut info_updates = thread.subscribe_to_thread_info().await.unwrap();
             server
                 .sync_room(
                     &client,
                     JoinedRoomBuilder::new(room_id).add_receipt(
                         f.read_receipts()
-                            .add(
-                                event_id!("$reply3"),
-                                own,
-                                receipt_type.clone(),
-                                ReceiptThread::Unthreaded,
-                            )
+                            .add(last, own, receipt_type.clone(), ReceiptThread::Unthreaded)
                             .into_event(),
                     ),
                 )
                 .await;
-            assert_let_timeout!(Ok(_) = updates.recv());
-            assert_eq!(thread.num_unread_messages().await.unwrap(), 0);
+            assert_let_timeout!(Some(info) = info_updates.next());
+            assert_eq!(info.read_receipts.num_unread, 0);
+            assert_eq!(info.read_receipts.latest_active.unwrap().event_id, last);
         }
     }
 }
