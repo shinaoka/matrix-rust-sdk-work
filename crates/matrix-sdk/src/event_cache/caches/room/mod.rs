@@ -724,6 +724,7 @@ impl RoomEventCacheInner {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt;
     use matrix_sdk_base::{RoomState, event_cache::Event};
     use matrix_sdk_test::{async_test, event_factory::EventFactory};
     use ruma::{
@@ -765,14 +766,7 @@ mod tests {
         assert!(cache.find_event(target).await.unwrap().is_none());
         // A suspended guard remains cancellable and is not redaction evidence.
         let write_guard = cache.inner.state.write().await.unwrap();
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(10),
-                cache.redacted_event_ids(&[target.to_owned()])
-            )
-            .await
-            .is_err()
-        );
+        assert!(cache.redacted_event_ids(&[target.to_owned()]).now_or_never().is_none());
         drop(write_guard);
         assert!(
             cache
