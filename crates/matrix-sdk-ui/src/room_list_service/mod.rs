@@ -1933,7 +1933,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_rooms_request_matches_element_x_26_07_28() -> Result<(), TestError> {
+    async fn all_rooms_request_matches_element_x_26_07_28_and_upstream_additions()
+    -> Result<(), TestError> {
         let server = MatrixMockServer::new().await;
         server.mock_versions().with_thread_subscriptions().ok().up_to_n_times(3).mount().await;
         let client = server
@@ -2006,6 +2007,8 @@ mod tests {
                 ["m.space.child", "*"],
                 ["org.matrix.msc3672.beacon_info", "*"],
                 ["org.matrix.msc1763.retention", ""],
+                // Upstream SDK #7497 also requests every room/space image pack.
+                ["m.room.image_pack", "*"],
             ])
         );
 

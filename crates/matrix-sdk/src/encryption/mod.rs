@@ -2218,11 +2218,7 @@ impl Encryption {
         withhelds
             .into_iter()
             .filter_map(|entry| {
-                use matrix_sdk_base::crypto::types::events::room_key_withheld::RoomKeyWithheldContent;
-                let session = match &entry.content {
-                    RoomKeyWithheldContent::MegolmV1AesSha2(c) => c.session_id()?,
-                    RoomKeyWithheldContent::Unknown(_) => return None,
-                };
+                let session = entry.content.megolm_session_id()?;
                 let code = entry.content.withheld_code();
                 Some((session.to_owned(), code))
             })

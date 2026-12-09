@@ -939,7 +939,7 @@ mod tests {
             .to_string(),
         )?;
         let event = ProcessedToDeviceEvent::PlainText(raw);
-        let first = tokio::spawn({
+        let first = matrix_sdk_common::executor::spawn({
             let client = client.clone();
             let event = event.clone();
             async move { client.handle_sync_to_device_events(&[event]).await }

@@ -12,11 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{
-    collections::HashSet,
-    iter,
-    time::{Duration, SystemTime},
-};
+use std::{collections::HashSet, iter};
 
 use matrix_sdk_base::{
     RoomState,
@@ -30,6 +26,7 @@ use ruma::{
     OwnedUserId, UserId,
     api::error::ErrorKind,
     events::room::{MediaSource, history_visibility::HistoryVisibility},
+    time::{Duration, SystemTime},
 };
 use tracing::{debug, info, instrument, warn};
 

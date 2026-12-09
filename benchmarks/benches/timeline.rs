@@ -80,14 +80,19 @@ pub fn create_timeline_with_initial_events(c: &mut Criterion) {
         .add_state_event(f.room_encryption().sender(&sender_id))
         .add_timeline_bulk(events);
 
-    let room = runtime.block_on(async move {
+    let (room, _cache_subscription) = runtime.block_on(async move {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
 
-        let room = server.sync_room(&client, builder).await;
-        drop(server);
+        let room = server.sync_joined_room(&client, room_id).await;
+        let (cache, _) = client.event_cache().unwrap().room(room.room_id()).await.unwrap();
+        // Pin the full in-memory history before seeding it. An unsubscribed
+        // room only retains its last chunk, including between timed builds.
+        let (_, subscription) = cache.subscribe().await.unwrap();
+        server.sync_room(&client, builder).await;
+        assert_eq!(cache.events().await.unwrap().len(), NUM_EVENTS);
 
-        room
+        (room, subscription)
     });
 
     let mut group = c.benchmark_group("Create a timeline");
