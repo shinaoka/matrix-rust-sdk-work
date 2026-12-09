@@ -145,5 +145,6 @@ pub(super) async fn repair(
     }
 }
 
-#[cfg(test)]
+// These integration fixtures start a local wiremock server.
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
