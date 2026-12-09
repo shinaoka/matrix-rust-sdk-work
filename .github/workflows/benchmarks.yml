@@ -88,12 +88,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup rust toolchain, cache and cargo-codspeed binary
+      - name: Set up Rust and the benchmark cache
         uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3
         with:
           channel: stable
           cache-target: release
-          bins: cargo-codspeed
+          bins: ${{ env.USE_CODSPEED == 'true' && 'cargo-codspeed' || '' }}
 
       - name: Build the benchmark target(s)
         if: env.USE_CODSPEED == 'true'
