@@ -2075,14 +2075,14 @@ mod tests {
         let second_account = alice_2_account();
         let alice_device = DeviceData::from_account(&second_account);
         let (outbound, session) =
-            account().create_group_session_pair_with_defaults(room_id()).await;
+            account().create_group_session_pair_with_defaults(TestRoom::Default.into()).await;
         let result = outbound.encrypt("m.dummy", &message_like_event_content!({})).await;
         let _room_event = wrap_encrypted_content(machine.user_id(), result.content);
         let export = session.export_at_index(10).await;
         let content: ForwardedRoomKeyContent = export.try_into().unwrap();
         let event = DecryptedOlmV1Event::new(
-            alice_id(),
-            alice_id(),
+            User::Alice.into(),
+            User::Alice.into(),
             alice_device.ed25519_key().unwrap(),
             None,
             content,
@@ -2137,7 +2137,7 @@ mod tests {
         machine.inner.store.save_device_data(devices).await.unwrap();
 
         let (outbound, session) =
-            bob_owner.create_group_session_pair_with_defaults(room_id()).await;
+            bob_owner.create_group_session_pair_with_defaults(TestRoom::Default.into()).await;
         let result = outbound.encrypt("m.dummy", &message_like_event_content!({})).await;
         let room_event = wrap_encrypted_content(machine.user_id(), result.content);
 
@@ -2152,8 +2152,8 @@ mod tests {
         let export = session.export_at_index(10).await;
         let content: ForwardedRoomKeyContent = export.try_into().unwrap();
         let event = DecryptedOlmV1Event::new(
-            bob_id(),
-            bob_id(),
+            User::Bob.into(),
+            User::Bob.into(),
             stranger.ed25519_key().unwrap(),
             None,
             content,
@@ -2414,7 +2414,7 @@ mod tests {
     #[cfg(feature = "automatic-room-key-forwarding")]
     async fn test_historical_verified_own_request_is_forwarded_after_rotation() {
         let (alice_machine, old_session, responder) = machines_for_key_share_test_helper(
-            alice_id(),
+            User::Alice,
             true,
             EventEncryptionAlgorithm::MegolmV1AesSha2,
         )
@@ -2427,18 +2427,18 @@ mod tests {
         responder
             .inner
             .store
-            .get_device(alice_id(), alice_device_id())
+            .get_device(User::Alice.into(), TestDevice::Default.into())
             .await
             .unwrap()
             .unwrap()
             .set_trust_state(LocalTrust::Verified);
         let request = alice_machine.outgoing_to_device_requests().await.unwrap().remove(0);
-        let event = request_to_event(alice_id(), alice_id(), &request);
+        let event = request_to_event(User::Alice.into(), User::Alice.into(), &request);
         let (new_session, _) = responder
             .inner
             .store
             .static_account()
-            .create_group_session_pair_with_defaults(room_id())
+            .create_group_session_pair_with_defaults(TestRoom::Default.into())
             .await;
         assert_ne!(old_session.session_id(), new_session.session_id());
         responder.inner.outbound_group_sessions.insert(new_session);
@@ -2460,7 +2460,7 @@ mod tests {
     #[cfg(feature = "automatic-room-key-forwarding")]
     async fn test_historical_peer_request_records_missing_old_outbound_proof() {
         let (alice_machine, old_session, responder) = machines_for_key_share_test_helper(
-            bob_id(),
+            User::Bob,
             true,
             EventEncryptionAlgorithm::MegolmV1AesSha2,
         )
@@ -2471,12 +2471,12 @@ mod tests {
             captured.lock().unwrap().push(event);
         })));
         let request = alice_machine.outgoing_to_device_requests().await.unwrap().remove(0);
-        let event = request_to_event(alice_id(), alice_id(), &request);
+        let event = request_to_event(User::Alice.into(), User::Alice.into(), &request);
         let (new_session, _) = responder
             .inner
             .store
             .static_account()
-            .create_group_session_pair_with_defaults(room_id())
+            .create_group_session_pair_with_defaults(TestRoom::Default.into())
             .await;
         assert_ne!(old_session.session_id(), new_session.session_id());
         responder.inner.outbound_group_sessions.insert(new_session);
