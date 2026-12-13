@@ -85,7 +85,7 @@ impl RoomIndex {
         if operations.is_empty() || roots.clone().count() != operations.len() {
             return Ok(false);
         }
-        if !self.absent_roots(roots.clone()).is_some_and(|ids| ids.len() == operations.len()) {
+        if self.absent_roots(roots.clone()).is_none_or(|ids| ids.len() != operations.len()) {
             return Ok(false);
         }
         for doc in roots {

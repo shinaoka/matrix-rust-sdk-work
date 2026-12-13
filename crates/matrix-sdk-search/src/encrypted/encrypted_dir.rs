@@ -42,6 +42,8 @@ use tantivy::directory::{
 };
 use zeroize::Zeroizing;
 
+mod ranged;
+
 type Aes256Ctr = ctr::Ctr128BE<Aes256>;
 
 use crate::encrypted::encrypted_stream::{AesReader, AesWriter};
@@ -195,7 +197,7 @@ pub struct DecryptedFileAccounting {
     /// Number of `open_read`/`atomic_read` round trips since the directory
     /// opened.
     opened_files_total: AtomicU64,
-    /// Total decrypted plaintext bytes read since the directory opened.
+    /// Cumulative plaintext bytes decrypted, including repeated range reads.
     decrypted_bytes_total: AtomicU64,
     /// Plaintext bytes currently referenced by at least one live owner.
     live_len_bytes: AtomicU64,
@@ -209,7 +211,7 @@ pub struct DecryptedFileAccountingSnapshot {
     /// Number of `open_read`/`atomic_read` round trips since the directory
     /// opened.
     pub opened_files_total: u64,
-    /// Total decrypted plaintext bytes read since the directory opened.
+    /// Cumulative plaintext bytes decrypted, including repeated range reads.
     pub decrypted_bytes_total: u64,
     /// Plaintext bytes currently referenced by at least one live owner.
     pub live_len_bytes: u64,
@@ -235,7 +237,7 @@ impl DecryptedFileAccounting {
     }
 }
 
-/// Owns the decrypted plaintext of one encrypted file and charges its live
+/// Owns the decrypted plaintext of one file or range and charges its live
 /// allocation to the shared accounting until the last reference drops.
 ///
 /// Every `OwnedBytes` slice/clone of the decrypted file shares this one owner
@@ -694,6 +696,21 @@ impl Directory for EncryptedMmapDirectory {
             .read_bytes()
             .map_err(|err| <IoError as IntoTvError<OpenReadError>>::into_tv_err(err, path))?;
 
+        // Deletion checks read only the ID fields of large postings files.
+        // Keep small and frequently read metadata on the eager path.
+        if bytes.len() >= 1024 * 1024
+            && matches!(path.extension().and_then(|e| e.to_str()), Some("idx" | "pos"))
+        {
+            let handle = ranged::RangedComponent::open(
+                bytes,
+                &self.encryption_key,
+                &self.mac_key,
+                self.accounting.clone(),
+            )
+            .map_err(|err| <IoError as IntoTvError<OpenReadError>>::into_tv_err(err, path))?;
+            return Ok(FileSlice::new(Arc::new(handle)));
+        }
+
         let decrypted = self
             .decrypt_component(bytes.as_slice())
             .map_err(|err| <IoError as IntoTvError<OpenReadError>>::into_tv_err(err, path))?;
@@ -1053,3 +1070,6 @@ mod tests {
         assert_eq!(slice.read_bytes().expect("bytes should read").len(), 64);
     }
 }
+
+#[cfg(test)]
+mod range_tests;
