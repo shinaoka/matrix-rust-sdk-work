@@ -613,6 +613,22 @@ impl EncryptedMmapDirectory {
         Ok(())
     }
 
+    fn decrypt_component(&self, data: &[u8]) -> std::io::Result<Vec<u8>> {
+        let mut reader = AesReader::<Aes256Ctr, _>::new::<HmacReset<Sha256>>(
+            Cursor::new(data),
+            &self.encryption_key,
+            &self.mac_key,
+            IV_SIZE,
+            MAC_LENGTH,
+        )?;
+
+        // AesReader validated the framing and MAC. CTR preserves length, so
+        // concurrent merge readers can allocate exactly the plaintext size.
+        let mut decrypted = vec![0; data.len() - IV_SIZE - MAC_LENGTH];
+        reader.read_exact(&mut decrypted)?;
+        Ok(decrypted)
+    }
+
     /// Generate a random IV.
     fn generate_iv() -> Result<[u8; IV_SIZE], IoError> {
         let mut iv = [0u8; IV_SIZE];
@@ -678,18 +694,8 @@ impl Directory for EncryptedMmapDirectory {
             .read_bytes()
             .map_err(|err| <IoError as IntoTvError<OpenReadError>>::into_tv_err(err, path))?;
 
-        let mut reader = AesReader::<Aes256Ctr, _>::new::<HmacReset<Sha256>>(
-            Cursor::new(bytes.as_slice()),
-            &self.encryption_key,
-            &self.mac_key,
-            IV_SIZE,
-            MAC_LENGTH,
-        )
-        .map_err(|err| <IoError as IntoTvError<OpenReadError>>::into_tv_err(err, path))?;
-
-        let mut decrypted = Vec::new();
-        reader
-            .read_to_end(&mut decrypted)
+        let decrypted = self
+            .decrypt_component(bytes.as_slice())
             .map_err(|err| <IoError as IntoTvError<OpenReadError>>::into_tv_err(err, path))?;
 
         match &self.accounting {
@@ -733,18 +739,8 @@ impl Directory for EncryptedMmapDirectory {
     fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
         let data = self.mmap_dir.atomic_read(path)?;
 
-        let mut reader = AesReader::<Aes256Ctr, _>::new::<HmacReset<Sha256>>(
-            Cursor::new(data),
-            &self.encryption_key,
-            &self.mac_key,
-            IV_SIZE,
-            MAC_LENGTH,
-        )
-        .map_err(|err| <IoError as IntoTvError<OpenReadError>>::into_tv_err(err, path))?;
-        let mut decrypted = Vec::new();
-
-        reader
-            .read_to_end(&mut decrypted)
+        let decrypted = self
+            .decrypt_component(&data)
             .map_err(|err| <IoError as IntoTvError<OpenReadError>>::into_tv_err(err, path))?;
         if let Some(accounting) = &self.accounting {
             // The returned `Vec` belongs to the caller and is transient; only
@@ -951,7 +947,7 @@ mod tests {
         assert_eq!(after_open.opened_files_total, 1);
         assert_eq!(after_open.decrypted_bytes_total, 4096);
         assert_eq!(after_open.live_len_bytes, 4096);
-        assert!(after_open.live_capacity_bytes >= 4096, "capacity must cover the allocation");
+        assert_eq!(after_open.live_capacity_bytes, 4096);
 
         // The charge lives with the allocation, not with the FileSlice: a
         // reader that converted to OwnedBytes (e.g. an AliveBitSet)

@@ -215,7 +215,10 @@ impl RoomIndex {
     /// Merge as soon as there are two segments of the same layer, so a room
     /// index usually stays at a single segment.
     fn writer(&self) -> Result<SearchIndexWriter, IndexError> {
-        let writer = self.index.writer(TANTIVY_INDEX_MEMORY_BUDGET)?;
+        // Each indexing worker can flush a separate segment for the same
+        // room batch. Keep small commits together to avoid decrypting and
+        // merging those extra segments alongside the existing room history.
+        let writer = self.index.writer_with_num_threads(1, TANTIVY_INDEX_MEMORY_BUDGET)?;
 
         let mut merge_policy = LogMergePolicy::default();
         merge_policy.set_min_num_segments(2);
@@ -562,6 +565,9 @@ impl RoomIndex {
             return self.refresh_roots(std::iter::once(root), false);
         }
         let mut writer = self.writer()?;
+        if self.append_fresh(&writer, std::slice::from_ref(&operation))? {
+            return self.commit_batch(&mut writer).map(|_| ());
+        }
         let reader = self.reader()?;
         let rollback = self.begin_batch();
         let result = match Self::execute_with_retry(
@@ -614,6 +620,11 @@ impl RoomIndex {
             );
         }
         let mut writer = self.writer()?;
+        if self.append_fresh(&writer, &operations)? {
+            self.commit_batch(&mut writer)?;
+            writer.wait_merging_threads()?;
+            return Ok(());
+        }
         let reader = self.reader()?;
         let rollback = self.begin_batch();
         let mut operations = operations.into_iter();

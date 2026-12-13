@@ -1,10 +1,14 @@
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::VecDeque, mem};
+use std::{
+    collections::{HashSet, VecDeque},
+    mem,
+};
 
-use ruma::OwnedEventId;
+use ruma::{EventId, OwnedEventId};
 use sha2::{Digest, Sha256};
+use tantivy::{directory::CompositeFile, index::SegmentComponent, termdict::TermDictionary};
 
 use super::{IndexableEvent, RoomIndex, RoomIndexOperation};
 use crate::{error::IndexError, schema::MatrixSearchIndexSchema as _};
@@ -44,9 +48,61 @@ impl IndexableEvent {
 }
 
 impl RoomIndex {
+    // Called under the writer lock. Both ID fields are STRING (raw bytes).
+    // Inspect one segment's .term at a time, without opening postings or
+    // positions. Deleted terms can only cause an unnecessary replacement.
+    // Missing fields or unreadable dictionaries must never prove absence.
+    fn absent_roots<'a>(
+        &self,
+        roots: impl Iterator<Item = &'a IndexableEvent>,
+    ) -> Option<HashSet<&'a EventId>> {
+        let mut absent: HashSet<&EventId> = roots.map(|doc| doc.event_id.as_ref()).collect();
+        for segment in self.index.searchable_segments().ok()? {
+            let file = segment.open_read(SegmentComponent::Terms).ok()?;
+            let fields = CompositeFile::open(&file).ok()?;
+            for field in [self.schema.primary_key(), self.schema.deletion_key()] {
+                let terms = TermDictionary::open(fields.open_read(field)?).ok()?;
+                absent.retain(|id| matches!(terms.term_ord(id.as_str().as_bytes()), Ok(None)));
+                if absent.is_empty() {
+                    return Some(absent);
+                }
+            }
+        }
+        Some(absent)
+    }
+
+    // Add is first-write-wins. Only bypass its reader when every ID is
+    // distinct, absent and self-rooted. Otherwise use the normal batch.
+    pub(super) fn append_fresh(
+        &self,
+        writer: &super::SearchIndexWriter,
+        operations: &[RoomIndexOperation],
+    ) -> Result<bool, IndexError> {
+        let roots = operations.iter().filter_map(|op| match op {
+            RoomIndexOperation::Add(doc) if doc.event_id == doc.original_event_id => Some(doc),
+            _ => None,
+        });
+        if operations.is_empty() || roots.clone().count() != operations.len() {
+            return Ok(false);
+        }
+        if !self.absent_roots(roots.clone()).is_some_and(|ids| ids.len() == operations.len()) {
+            return Ok(false);
+        }
+        for doc in roots {
+            Self::execute_with_retry(
+                || {
+                    writer.add(self.schema.make_doc(doc.clone())?)?;
+                    Ok(())
+                },
+                5,
+            )?;
+        }
+        Ok(true)
+    }
+
     pub(super) fn refresh_roots<'a>(
         &mut self,
-        roots: impl Iterator<Item = &'a IndexableEvent>,
+        roots: impl Iterator<Item = &'a IndexableEvent> + Clone,
         wait_for_merges: bool,
     ) -> Result<(), IndexError> {
         let mut writer = self.writer()?;
@@ -60,8 +116,9 @@ impl RoomIndex {
             recent = RecentRoots::default();
         }
 
+        let mut absent = None;
         let mut changed = false;
-        for doc in roots {
+        for doc in roots.clone() {
             let digest = doc.root_fingerprint();
             if let Some(pos) = recent.documents.iter().position(|(id, _)| id == &doc.event_id) {
                 if recent.documents[pos].1 == digest {
@@ -70,13 +127,16 @@ impl RoomIndex {
                 recent.documents.remove(pos);
             }
 
-            // Both keys of the replacement equal the removal term. The writer
-            // deletes every previous version before adding the new document,
-            // including earlier writes in this batch. No reader is needed.
+            // Defer the check until a real write. Consume each proof once:
+            // another version in this batch or a retry must replace it.
+            let fresh =
+                absent.get_or_insert_with(|| self.absent_roots(roots.clone()).unwrap_or_default());
             Self::execute_with_retry(
                 || {
                     let replacement = self.schema.make_doc(doc.clone())?;
-                    writer.remove(&doc.event_id);
+                    if !fresh.remove::<EventId>(&doc.event_id) {
+                        writer.remove(&doc.event_id);
+                    }
                     writer.add(replacement)?;
                     Ok(())
                 },
