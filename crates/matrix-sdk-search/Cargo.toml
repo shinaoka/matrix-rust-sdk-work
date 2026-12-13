@@ -13,6 +13,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs", "--generate-link-to-definition"]
 
 [dependencies]
+async-trait.workspace = true
 byteorder.workspace = true
 aes = { version = "0.9.4", default-features = false }
 ctr = { version = "0.10.1", default-features = false}
