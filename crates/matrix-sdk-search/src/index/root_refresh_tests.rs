@@ -86,3 +86,84 @@ fn changed_document_fields_are_committed_for_the_same_root() {
     room.execute(RoomIndexOperation::Edit(root.to_owned(), doc)).unwrap();
     assert_ne!(room.index.load_metas().unwrap().opstamp, before);
 }
+
+#[test]
+fn fresh_roots_do_not_read_back_their_postings_for_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let accounting = std::sync::Arc::new(super::DecryptedFileAccounting::default());
+    let mut room =
+        RoomIndexBuilder::new_on_disk(dir.path().to_owned(), room_id!("!qa:example.invalid"))
+            .config(crate::config::SearchIndexConfig::ngram(2, 4).unwrap())
+            .encrypted("synthetic")
+            .with_decrypted_accounting(accounting.clone())
+            .build()
+            .unwrap();
+    let batch = (0..512)
+        .map(|i| {
+            let id = ruma::EventId::parse(format!("$event{i}")).unwrap();
+            refresh(&id, &format!("message {i} {:x} example", i as u64 * 3141592653))
+        })
+        .collect();
+    room.bulk_execute(batch).unwrap();
+    let segments = room.index.searchable_segments().unwrap();
+    assert_eq!(segments.len(), 1);
+    let path = segments[0].relative_path(tantivy::index::SegmentComponent::Postings);
+    let size = dir.path().join("!qa:example.invalid").join(path).metadata().unwrap().len();
+    assert!(accounting.snapshot().decrypted_bytes_total < size);
+}
+
+#[test]
+fn reopened_edits_and_replays_replace_both_identities() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        RoomIndexBuilder::new_on_disk(dir.path().to_owned(), room_id!("!qa:example.invalid"))
+            .encrypted("synthetic")
+            .build()
+            .unwrap()
+    };
+    let root = event_id!("$original");
+    let edit = event_id!("$revision");
+    for target in [root, edit] {
+        let mut room = open();
+        let RoomIndexOperation::Edit(_, mut doc) = refresh(edit, "previous") else {
+            unreachable!()
+        };
+        doc.original_event_id = root.to_owned();
+        room.bulk_execute(vec![RoomIndexOperation::Add(doc)]).unwrap();
+        drop(room);
+        let mut room = open();
+        room.bulk_execute(vec![refresh(target, "updated")]).unwrap();
+        assert_eq!(room.search("previous", 4, None).unwrap().total_count, 0);
+        drop(room);
+        let mut room = open();
+        room.bulk_execute(vec![refresh(target, "updated")]).unwrap();
+        assert_eq!(room.search("updated", 4, None).unwrap().total_count, 1);
+        room.bulk_execute(vec![RoomIndexOperation::Remove(target.to_owned())]).unwrap();
+    }
+}
+
+#[test]
+fn two_fresh_versions_in_one_batch_keep_only_the_last() {
+    let mut room = RoomIndexBuilder::new_in_memory(room_id!("!qa:example.invalid")).build();
+    let id = event_id!("$same");
+    room.bulk_execute(vec![refresh(id, "first"), refresh(id, "last")]).unwrap();
+    assert_eq!(room.search("first", 4, None).unwrap().total_count, 0);
+    assert_eq!(room.search("last", 4, None).unwrap().total_count, 1);
+}
+
+#[test]
+fn add_replay_preserves_first_version_across_batches() {
+    let mut room = RoomIndexBuilder::new_in_memory(room_id!("!qa:example.invalid")).build();
+    let add = |id, body| {
+        let RoomIndexOperation::Edit(_, doc) = refresh(id, body) else { unreachable!() };
+        RoomIndexOperation::Add(doc)
+    };
+    let id = event_id!("$same");
+    room.bulk_execute(vec![add(id, "original")]).unwrap();
+    room.execute(add(id, "changed")).unwrap();
+    let next = event_id!("$next");
+    room.bulk_execute(vec![add(next, "second"), add(next, "third")]).unwrap();
+    for (word, count) in [("original", 1), ("changed", 0), ("second", 1), ("third", 0)] {
+        assert_eq!(room.search(word, 4, None).unwrap().total_count, count);
+    }
+}
