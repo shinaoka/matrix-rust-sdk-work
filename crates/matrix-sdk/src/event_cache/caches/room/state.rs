@@ -67,7 +67,8 @@ use super::{
         event_linked_chunk::EventLinkedChunk,
         pagination::SharedPaginationStatus,
         read_receipts::{
-            MaybeReceiptEventContent, RoomReadReceiptEventFilter, compute_unread_counts_with_carry_over,
+            MaybeReceiptEventContent, RoomReadReceiptEventFilter,
+            compute_unread_counts_with_carry_over,
         },
         subscriber::SubscribersHandle,
     },
@@ -1434,9 +1435,10 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
         // #2614: once unloaded, the counts may cover events that are not
         // resident; a recount without a resident receipt must not drop them.
-        let carry_over = self.state.unread_counts_partial.then(|| {
-            if self.state.post_processing_live_sync_batch { batch } else { &[][..] }
-        });
+        let carry_over = self
+            .state
+            .unread_counts_partial
+            .then(|| if self.state.post_processing_live_sync_batch { batch } else { &[][..] });
         let receipt_resident = compute_unread_counts_with_carry_over(
             &self.state.own_user_id,
             receipt_event,
