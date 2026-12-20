@@ -48,6 +48,19 @@ pub(in super::super) mod selectors;
 pub struct State {
     store: EventCacheStoreLock,
     by_room: HashMap<OwnedRoomId, StateForRoom>,
+    /// Koushi #2614 resident-history policy and counters.
+    history_policy: HistoryResidencyPolicy,
+}
+
+/// Koushi #2614: whether room-timeline history the embedder does not retain is
+/// unloaded from memory, and lifetime counters of what that did.
+///
+/// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+#[derive(Debug, Default)]
+struct HistoryResidencyPolicy {
+    unload_unretained: bool,
+    unloads: u64,
+    rehydrations: u64,
 }
 
 #[derive(Default)]
@@ -85,7 +98,11 @@ impl StateLock {
     pub fn new(store: EventCacheStoreLock) -> Self {
         Self {
             inner: Arc::new(StateLockInner {
-                locked_state: RwLock::new(State { store, by_room: HashMap::new() }),
+                locked_state: RwLock::new(State {
+                    store,
+                    by_room: HashMap::new(),
+                    history_policy: HistoryResidencyPolicy::default(),
+                }),
                 state_lock_upgrade_mutex: Mutex::new(()),
             }),
         }
@@ -208,11 +225,29 @@ impl StateLock {
         &self,
     ) -> crate::event_cache::EventCacheMemoryDiagnostics {
         let state = self.inner.locked_state.read().await;
-        let mut counters = crate::event_cache::EventCacheMemoryDiagnostics::default();
+        let mut counters = crate::event_cache::EventCacheMemoryDiagnostics {
+            unload_unretained_history: state.history_policy.unload_unretained,
+            history_unloads: state.history_policy.unloads,
+            history_rehydrations: state.history_policy.rehydrations,
+            ..Default::default()
+        };
         for room_state in state.by_room.values() {
             if let Some(room) = &room_state.room {
                 let room_counters = room.memory_counters();
                 counters.rooms += 1;
+                if room_counters.history_unloaded {
+                    counters.unloaded_rooms += 1;
+                }
+                if room_counters.history_retained {
+                    counters.retained_rooms += 1;
+                } else if room_counters.events > 0 {
+                    counters.unretained_rooms_with_events += 1;
+                    counters.unretained_events =
+                        counters.unretained_events.saturating_add(room_counters.events);
+                    if room_counters.subscribers == 0 {
+                        counters.unretained_idle_rooms_with_events += 1;
+                    }
+                }
                 counters.chunks = counters.chunks.saturating_add(room_counters.chunks);
                 counters.events = counters.events.saturating_add(room_counters.events);
                 counters.gap_chunks = counters.gap_chunks.saturating_add(room_counters.gap_chunks);
@@ -270,6 +305,50 @@ impl StateLock {
                 guard
             }
         })
+    }
+
+    /// Enable or disable unloading of room-timeline history the embedder does
+    /// not retain (#2614). Enabling it unloads every eligible room now;
+    /// disabling it leaves unloaded rooms to rehydrate on their next write
+    /// access. Returns the number of rooms unloaded by this call.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub(super) async fn set_unload_unretained_history(&self, enabled: bool) -> Result<u64> {
+        let mut guard = self.write().await?;
+        guard.state.history_policy.unload_unretained = enabled;
+        if enabled { guard.unload_eligible_rooms(None).await } else { Ok(0) }
+    }
+
+    /// Mark a room's resident history as retained (or not) by the embedder
+    /// (#2614). Releasing a room unloads it now when it is eligible. Returns
+    /// whether the room was unloaded by this call.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub(super) async fn set_room_history_retained(
+        &self,
+        room_id: &RoomId,
+        retained: bool,
+    ) -> Result<bool> {
+        let mut guard = self.write().await?;
+        let Some(room) = guard.state.by_room.get_mut(room_id).and_then(|state| state.room.as_mut())
+        else {
+            return Ok(false);
+        };
+        room.set_history_retained(retained);
+        if retained {
+            return Ok(false);
+        }
+        Ok(guard.unload_eligible_rooms(Some(room_id)).await? > 0)
+    }
+
+    /// Unload one room (or every room) whose history is not retained, has no
+    /// subscriber and no running pagination, when the policy is enabled
+    /// (#2614). Returns the number of rooms unloaded.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub(super) async fn unload_unretained_history(&self, room_id: Option<&RoomId>) -> Result<u64> {
+        let mut guard = self.write().await?;
+        guard.unload_eligible_rooms(room_id).await
     }
 
     /// Clear and reload all states —in-memory and in-store— for all rooms if
@@ -561,6 +640,58 @@ impl<'state> ReloadableStateLockWriteGuard<'state> {
         }
     }
 
+    /// Reload the last persisted chunk of an unloaded room (#2614).
+    async fn rehydrate_room(&mut self, room_id: &RoomId) -> Result<()> {
+        let Some(room_state) =
+            self.state.by_room.get_mut(room_id).and_then(|state| state.room.as_mut())
+        else {
+            return Ok(());
+        };
+        if !room_state.history_unloaded() {
+            return Ok(());
+        }
+        let mut room_state = StateLockWriteGuard {
+            state: StateLockWriteGuardKind::Reference(room_state),
+            store: self.store.clone(),
+            _tracing_timer: None,
+        };
+        let rehydrated = room_state.rehydrate_if_unloaded().await?;
+        drop(room_state);
+        if rehydrated {
+            self.state.history_policy.rehydrations += 1;
+        }
+        Ok(())
+    }
+
+    /// Unload eligible rooms when the policy is enabled (#2614).
+    async fn unload_eligible_rooms(&mut self, room_id: Option<&RoomId>) -> Result<u64> {
+        if !self.state.history_policy.unload_unretained {
+            return Ok(0);
+        }
+        let mut unloaded = 0;
+        let rooms = if let Some(room_id) = room_id {
+            Either::Left(self.state.by_room.get_mut(room_id).into_iter())
+        } else {
+            Either::Right(self.state.by_room.values_mut())
+        };
+        for StateForRoom { room, .. } in rooms {
+            let Some(room_state) = room.as_mut() else { continue };
+            if !room_state.can_unload_history() {
+                continue;
+            }
+            let mut room_state = StateLockWriteGuard {
+                state: StateLockWriteGuardKind::Reference(room_state),
+                store: self.store.clone(),
+                _tracing_timer: None,
+            };
+            if room_state.unload_history().await? {
+                unloaded += 1;
+            }
+        }
+        self.state.history_policy.unloads += unloaded;
+        Ok(unloaded)
+    }
+
     async fn reload(
         &mut self,
         preprocessing: ReloadPreprocessing,
@@ -760,7 +891,13 @@ where
     /// If the cross-process lock over the store is dirty (see
     /// [`EventCacheStoreLockState`]), the state is reloaded.
     pub async fn write(&self) -> Result<StateLockWriteGuard<'_, Selector::Item>> {
-        self.state_lock.write().await?.try_map_into_cache_state(&self.cache_state_selector)
+        let mut guard = self.state_lock.write().await?;
+        // #2614: a room whose resident history was unloaded reloads its last
+        // persisted chunk before any writer touches the linked chunk.
+        if let Some(room_id) = self.cache_state_selector.room_to_rehydrate() {
+            guard.rehydrate_room(room_id).await?;
+        }
+        guard.try_map_into_cache_state(&self.cache_state_selector)
     }
 
     /// Shortcut to reload (with no preprocessing) the state cache just for

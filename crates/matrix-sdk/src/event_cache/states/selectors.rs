@@ -17,7 +17,7 @@
 
 use std::collections::hash_map::Entry;
 
-use ruma::{OwnedEventId, OwnedRoomId};
+use ruma::{OwnedEventId, OwnedRoomId, RoomId};
 
 use super::{
     super::EventCacheError, EventFocusedCacheKey, EventFocusedCacheState, PinnedEventsCacheState,
@@ -40,6 +40,14 @@ pub trait CacheState {
     /// It returns `true` if it's been inserted, `false` otherwise, i.e. if the
     /// place is occupied.
     fn insert_once(&self, state: &mut State, cache_state: Self::Item) -> bool;
+
+    /// The room whose unloaded room-timeline history must be rehydrated
+    /// before a write access to this selection is handed out (#2614).
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    fn room_to_rehydrate(&self) -> Option<&RoomId> {
+        None
+    }
 }
 
 /// Select all states ([`RoomEventCacheState`], [`ThreadEventCacheState`],
@@ -67,6 +75,10 @@ impl CacheState for AllStatesSelector {
 
     fn insert_once(&self, _state: &mut State, _cache_state: Self::Item) -> bool {
         false
+    }
+
+    fn room_to_rehydrate(&self) -> Option<&RoomId> {
+        Some(&self.0)
     }
 }
 
@@ -108,6 +120,10 @@ impl CacheState for RoomStateSelector {
                 true
             }
         }
+    }
+
+    fn room_to_rehydrate(&self) -> Option<&RoomId> {
+        Some(&self.0)
     }
 }
 

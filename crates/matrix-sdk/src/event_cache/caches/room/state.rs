@@ -142,6 +142,20 @@ pub struct RoomEventCacheState {
     /// together with the items pushed after them (#2011). Only safe because
     /// removals precede pushes in the store.
     pending_store_only_updates: Vec<Update<Event, Gap>>,
+
+    /// Koushi #2614: the embedder keeps this room's resident history (the
+    /// room is in its recently-opened set). Only meaningful while the event
+    /// cache's unload policy is enabled.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    history_retained: bool,
+
+    /// Koushi #2614: the in-memory linked chunk has been unloaded to an empty
+    /// sentinel while the store keeps every chunk. Any write access rehydrates
+    /// the last persisted chunk first (see `CacheStateLock::write`).
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    history_unloaded: bool,
 }
 
 impl RoomEventCacheState {
@@ -238,6 +252,8 @@ impl RoomEventCacheState {
             pending_redactions,
             gap_topology_generation: 0,
             gap_snapshot_id: NEXT_GAP_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
+            history_retained: false,
+            history_unloaded: false,
         };
 
         state.rebuild_pending_redactions_with_store(&store_guard).await?;
@@ -265,7 +281,31 @@ impl RoomEventCacheState {
             events: stats.items,
             gap_chunks: stats.gaps,
             subscribers: self.subscribers_handle.count() as u64,
+            history_unloaded: self.history_unloaded,
+            history_retained: self.history_retained,
         }
+    }
+
+    /// Whether the in-memory history has been unloaded (#2614).
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub fn history_unloaded(&self) -> bool {
+        self.history_unloaded
+    }
+
+    /// Record whether the embedder retains this room's resident history.
+    pub(in super::super::super) fn set_history_retained(&mut self, retained: bool) {
+        self.history_retained = retained;
+    }
+
+    /// Whether unloading is allowed now: no subscriber observes the linked
+    /// chunk, no pagination is running and nothing is queued for the store.
+    pub(in super::super::super) fn can_unload_history(&self) -> bool {
+        !self.history_unloaded
+            && !self.history_retained
+            && self.subscribers_handle.count() == 0
+            && !matches!(self.pagination_status.get(), SharedPaginationStatus::Paginating { .. })
+            && self.pending_store_only_updates.is_empty()
     }
 
     pub(super) fn pending_redactions_for(
@@ -517,17 +557,36 @@ impl<'a> StateLockReadGuard<'a, RoomEventCacheState> {
             return Ok(RFindMapOutcome::ReachedLimit);
         }
 
-        // Events behind an in-memory gap are unknown, so they may be newer than
-        // anything stored before it.
-        if self.state.room_linked_chunk.rgap().is_some() {
-            return Ok(RFindMapOutcome::ReachedGap);
-        }
-
         let linked_chunk_id = LinkedChunkId::Room(&self.state.room_id);
-        let first_chunk_id = self.state.room_linked_chunk.first_chunk().identifier();
-        let mut prev_chunk_id = first_chunk_id;
 
-        for _ in 0..max_stored_chunks {
+        // #2614: an unloaded room keeps nothing in memory, so the walk starts
+        // at the persisted tail instead of before the (empty) sentinel chunk.
+        // The chunks read here are transient and never become resident.
+        let mut remaining = max_stored_chunks;
+        let mut prev_chunk_id = if self.state.history_unloaded {
+            let (Some(last_chunk), _) = self.store.load_last_chunk(linked_chunk_id).await? else {
+                return Ok(RFindMapOutcome::ReachedStart);
+            };
+            remaining -= 1;
+            match last_chunk.content {
+                ChunkContent::Gap(_) => return Ok(RFindMapOutcome::ReachedGap),
+                ChunkContent::Items(events) => {
+                    if let Some(found) = events.iter().rev().find_map(&mut predicate) {
+                        return Ok(RFindMapOutcome::Found(found));
+                    }
+                }
+            }
+            last_chunk.identifier
+        } else {
+            // Events behind an in-memory gap are unknown, so they may be newer
+            // than anything stored before it.
+            if self.state.room_linked_chunk.rgap().is_some() {
+                return Ok(RFindMapOutcome::ReachedGap);
+            }
+            self.state.room_linked_chunk.first_chunk().identifier()
+        };
+
+        for _ in 0..remaining {
             let Some(chunk) =
                 self.store.load_previous_chunk(linked_chunk_id, prev_chunk_id).await?
             else {
@@ -722,6 +781,61 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             .set(SharedPaginationStatus::Idle { hit_timeline_start: false });
 
         Ok(())
+    }
+
+    /// Drop every resident chunk, keeping the persisted linked chunk intact
+    /// (#2614). Queued store updates are flushed first; no diff is published
+    /// because there is no subscriber (see
+    /// [`RoomEventCacheState::can_unload_history`]), and the next write access
+    /// reloads the last persisted chunk before touching the linked chunk.
+    /// Returns `false` and leaves the state alone when unloading is not
+    /// allowed now.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub(in super::super::super) async fn unload_history(
+        &mut self,
+    ) -> Result<bool, EventCacheError> {
+        if !self.state.can_unload_history() {
+            return Ok(false);
+        }
+        self.propagate_changes().await?;
+        if self
+            .state
+            .room_linked_chunk
+            .shrink_to_last_reloaded_chunk(None, ChunkIdentifierGenerator::new_from_scratch(), None)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        // Nobody observes this linked chunk; the diffs describe an in-memory
+        // unload only and must never reach a later subscriber.
+        let _ = self.state.room_linked_chunk.updates_as_vector_diffs();
+        self.state
+            .pagination_status
+            .set(SharedPaginationStatus::Idle { hit_timeline_start: false });
+        self.state.history_unloaded = true;
+        Ok(true)
+    }
+
+    /// Reload the last persisted chunk if the in-memory history was unloaded
+    /// (#2614). Called before any write access is handed out, so every
+    /// mutation of the linked chunk starts from the persisted tail exactly as
+    /// after an auto-shrink.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub(in super::super::super) async fn rehydrate_if_unloaded(
+        &mut self,
+    ) -> Result<bool, EventCacheError> {
+        if !self.state.history_unloaded {
+            return Ok(false);
+        }
+        self.shrink_to_last_reloaded_chunk().await?;
+        // The unloaded linked chunk had no subscriber, and the subscriber
+        // that may come next reads the reloaded events directly: these
+        // diffs must not be replayed to it.
+        let _ = self.state.room_linked_chunk.updates_as_vector_diffs();
+        self.state.history_unloaded = false;
+        Ok(true)
     }
 
     /// Automatically shrink the room if there are no more subscribers, as

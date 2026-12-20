@@ -1125,6 +1125,9 @@ mod tests {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+mod history_residency_tests;
+
 #[cfg(all(test, not(target_family = "wasm")))] // This uses the cross-process lock, so needs time support.
 mod timed_tests {
     use std::{ops::Not, sync::Arc};

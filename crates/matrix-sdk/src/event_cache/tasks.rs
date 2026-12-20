@@ -108,13 +108,19 @@ pub(super) async fn auto_shrink_linked_chunk_task(
                     continue;
                 };
 
-                match caches.room().state().write().await {
+                let shrunk = match caches.room().state().write().await {
                     Ok(mut state) => state.auto_shrink_if_no_subscribers().await,
                     Err(err) => {
                         warn!(%room_id, ?err, "Failed to get the `RoomEventCacheStateLock`");
                         continue;
                     }
+                };
+                // #2614: the last subscriber of an unretained room is gone, so
+                // its last chunk goes too (no-op unless the policy is enabled).
+                if let Err(err) = inner.state.unload_unretained_history(Some(&room_id)).await {
+                    warn!(%room_id, ?err, "Failed to unload unretained room history");
                 }
+                shrunk
             }
 
             AutoShrinkMessage::Thread { room_id, thread_id } => {

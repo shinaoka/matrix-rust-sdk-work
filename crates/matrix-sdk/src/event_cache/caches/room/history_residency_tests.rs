@@ -1,0 +1,210 @@
+// Copyright 2026 The Matrix.org Foundation C.I.C.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// Modified for the Koushi desktop fork (#2614 resident-history unload); see
+// docs/upstream/matrix-rust-sdk-feedback.md in the Koushi repository.
+
+//! Koushi #2614: room-timeline history the embedder does not retain is
+//! unloaded from memory (including the last chunk) and rehydrated from the
+//! store on the next write access.
+
+use std::{sync::Arc, time::Duration};
+
+use matrix_sdk_base::{
+    RoomState,
+    event_cache::store::MemoryStore,
+    store::StoreConfig,
+    sync::{JoinedRoomUpdate, RoomUpdates, Timeline},
+};
+use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+use matrix_sdk_test::{async_test, event_factory::EventFactory};
+use ruma::{OwnedEventId, OwnedRoomId, user_id};
+
+use crate::{Client, test_utils::client::MockClientBuilder};
+
+async fn client_with_store() -> Client {
+    let event_cache_store = Arc::new(MemoryStore::new());
+    MockClientBuilder::new(None)
+        .on_builder(move |builder| {
+            builder.store_config(
+                StoreConfig::new(CrossProcessLockConfig::multi_process("history-residency"))
+                    .event_cache_store(event_cache_store.clone()),
+            )
+        })
+        .build()
+        .await
+}
+
+fn room(index: usize) -> OwnedRoomId {
+    OwnedRoomId::try_from(format!("!residency{index}:example.invalid")).unwrap()
+}
+
+fn event_id(room: usize, index: usize) -> OwnedEventId {
+    OwnedEventId::try_from(format!("$r{room}e{index}:example.invalid")).unwrap()
+}
+
+/// Deliver `count` new events by sync to every room in `rooms`, as one
+/// sync response, with a limited timeline the first time.
+async fn sync_rooms(client: &Client, rooms: &[usize], first: usize, count: usize, limited: bool) {
+    let mut updates = RoomUpdates::default();
+    for &index in rooms {
+        let room_id = room(index);
+        let f = EventFactory::new().room(&room_id).sender(user_id!("@peer:example.invalid"));
+        let events = (first..first + count)
+            .map(|n| {
+                f.text_msg(format!("synthetic {n}")).event_id(&event_id(index, n)).into_event()
+            })
+            .collect();
+        updates.joined.insert(
+            room_id,
+            JoinedRoomUpdate {
+                timeline: Timeline {
+                    limited,
+                    prev_batch: limited.then(|| format!("prev-{index}")),
+                    events,
+                },
+                ..Default::default()
+            },
+        );
+    }
+    client.event_cache().unwrap().handle_room_updates(updates).await.unwrap();
+}
+
+fn join(client: &Client, rooms: &[usize]) {
+    for &index in rooms {
+        client.base_client().get_or_create_room(&room(index), RoomState::Joined);
+    }
+}
+
+#[async_test]
+async fn test_never_subscribed_rooms_keep_their_tail_without_the_policy() {
+    // Upstream behaviour (policy disabled): a room that only ever received
+    // sync keeps its last chunk resident with no subscriber to drop.
+    let client = client_with_store().await;
+    let rooms: Vec<usize> = (0..8).collect();
+    join(&client, &rooms);
+    sync_rooms(&client, &rooms, 0, 3, true).await;
+
+    let diagnostics = client.event_cache().unwrap().memory_diagnostics().await;
+    assert_eq!(diagnostics.zero_subscriber_rooms_with_events, 8);
+    assert_eq!(diagnostics.unretained_idle_rooms_with_events, 8);
+    assert_eq!(diagnostics.unloaded_rooms, 0);
+}
+
+#[async_test]
+async fn test_unretained_rooms_hold_no_payload_after_sync_and_restore_from_store() {
+    let client = client_with_store().await;
+    let event_cache = client.event_cache().unwrap();
+    event_cache.set_unload_unretained_room_history(true).await.unwrap();
+    let rooms: Vec<usize> = (0..120).collect();
+    join(&client, &rooms);
+
+    sync_rooms(&client, &rooms, 0, 3, true).await;
+    let diagnostics = event_cache.memory_diagnostics().await;
+    assert_eq!(diagnostics.rooms, 120);
+    assert_eq!(diagnostics.events, 0, "{diagnostics:?}");
+    assert_eq!(diagnostics.unloaded_rooms, 120);
+    assert_eq!(diagnostics.unretained_rooms_with_events, 0);
+
+    // Fresh traffic rehydrates transiently, then unloads again.
+    sync_rooms(&client, &rooms, 3, 2, false).await;
+    let diagnostics = event_cache.memory_diagnostics().await;
+    assert_eq!(diagnostics.events, 0, "{diagnostics:?}");
+    assert_eq!(diagnostics.history_rehydrations, 120);
+
+    // The store keeps everything: a subscriber sees the persisted tail, with
+    // the fresh events appended after the first ones.
+    let (cache, _drop) = event_cache.room(&room(7)).await.unwrap();
+    let (events, subscriber) = cache.subscribe().await.unwrap();
+    let ids: Vec<_> = events.iter().filter_map(|event| event.event_id()).collect();
+    let expected: Vec<_> = (0..5).map(|n| event_id(7, n)).collect();
+    assert_eq!(ids, expected);
+
+    // A finder for the latest event reads the persisted tail of an unloaded
+    // room without making it resident.
+    let (other, _drop) = event_cache.room(&room(8)).await.unwrap();
+    let latest = other
+        .rfind_map_event_until_gap_by(4, |event| event.event_id().map(ToOwned::to_owned))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&latest, super::RFindMapOutcome::Found(id) if *id == event_id(8, 4)),
+        "{latest:?}"
+    );
+    assert_eq!(event_cache.memory_diagnostics().await.events, 5);
+
+    // Dropping the last subscriber of an unretained room unloads it again,
+    // including the last chunk.
+    drop(subscriber);
+    wait_for_events(&client, 0).await;
+}
+
+#[async_test]
+async fn test_retained_rooms_keep_their_tail_and_release_unloads() {
+    let client = client_with_store().await;
+    let event_cache = client.event_cache().unwrap();
+    event_cache.set_unload_unretained_room_history(true).await.unwrap();
+    let rooms: Vec<usize> = (0..4).collect();
+    join(&client, &rooms);
+    sync_rooms(&client, &rooms, 0, 3, true).await;
+
+    assert!(!event_cache.set_room_history_retained(&room(1), true).await.unwrap());
+    // A retained room rehydrates on its next write and then stays resident.
+    sync_rooms(&client, &rooms, 3, 1, false).await;
+    let diagnostics = event_cache.memory_diagnostics().await;
+    assert_eq!(diagnostics.retained_rooms, 1);
+    assert_eq!(diagnostics.events, 4, "{diagnostics:?}");
+    assert_eq!(diagnostics.unretained_rooms_with_events, 0);
+
+    // Releasing it unloads it immediately.
+    assert!(event_cache.set_room_history_retained(&room(1), false).await.unwrap());
+    assert_eq!(event_cache.memory_diagnostics().await.events, 0);
+}
+
+#[async_test]
+async fn test_enabling_the_policy_unloads_existing_idle_rooms_only() {
+    let client = client_with_store().await;
+    let event_cache = client.event_cache().unwrap();
+    let rooms: Vec<usize> = (0..3).collect();
+    join(&client, &rooms);
+    sync_rooms(&client, &rooms, 0, 2, true).await;
+
+    let (cache, _drop) = event_cache.room(&room(0)).await.unwrap();
+    let (_events, subscriber) = cache.subscribe().await.unwrap();
+    assert_eq!(event_cache.set_unload_unretained_room_history(true).await.unwrap(), 2);
+    let diagnostics = event_cache.memory_diagnostics().await;
+    assert_eq!(diagnostics.events, 2, "a subscribed room keeps its working set");
+    assert_eq!(diagnostics.unretained_idle_rooms_with_events, 0);
+    drop(subscriber);
+    wait_for_events(&client, 0).await;
+
+    // Disabling it unloads nothing more and lets rooms load again.
+    assert_eq!(event_cache.set_unload_unretained_room_history(false).await.unwrap(), 0);
+    sync_rooms(&client, &rooms, 2, 1, false).await;
+    assert_eq!(event_cache.memory_diagnostics().await.events, 9);
+}
+
+async fn wait_for_events(client: &Client, expected: u64) {
+    let event_cache = client.event_cache().unwrap();
+    for _ in 0..200 {
+        if event_cache.memory_diagnostics().await.events == expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!(
+        "resident events never reached {expected}: {:?}",
+        event_cache.memory_diagnostics().await
+    );
+}

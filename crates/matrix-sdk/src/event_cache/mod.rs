@@ -393,6 +393,11 @@ pub struct EventCacheRoomMemoryCounters {
     pub gap_chunks: u64,
     /// Active subscribers.
     pub subscribers: u64,
+    /// #2614: the resident history was unloaded to an empty sentinel; the
+    /// store keeps every chunk.
+    pub history_unloaded: bool,
+    /// #2614: the embedder retains this room's resident history.
+    pub history_retained: bool,
 }
 
 /// Content-free aggregate snapshot of the event cache's resident room-timeline
@@ -418,6 +423,25 @@ pub struct EventCacheMemoryDiagnostics {
     pub zero_subscriber_rooms: u64,
     /// Of those, rooms that also hold resident events.
     pub zero_subscriber_rooms_with_events: u64,
+    /// #2614: whether unretained room history is unloaded.
+    pub unload_unretained_history: bool,
+    /// #2614: rooms whose resident history is an empty unloaded sentinel
+    /// (counted in `rooms` and `chunks`, never in `events`).
+    pub unloaded_rooms: u64,
+    /// #2614: rooms the embedder marked as retained.
+    pub retained_rooms: u64,
+    /// #2614: rooms not retained by the embedder that still hold resident
+    /// events, with or without a subscriber.
+    pub unretained_rooms_with_events: u64,
+    /// #2614: of those, rooms with no subscriber (idle payload that the
+    /// policy should have unloaded once work settled).
+    pub unretained_idle_rooms_with_events: u64,
+    /// #2614: resident events held by rooms not retained by the embedder.
+    pub unretained_events: u64,
+    /// #2614: lifetime count of history unloads.
+    pub history_unloads: u64,
+    /// #2614: lifetime count of rehydrations from the store after an unload.
+    pub history_rehydrations: u64,
 }
 
 impl EventCache {
@@ -599,6 +623,46 @@ impl EventCache {
     /// lazily-created chunk links; see [`EventCacheMemoryDiagnostics`].
     pub async fn memory_diagnostics(&self) -> EventCacheMemoryDiagnostics {
         self.inner.state.in_memory_counters().await
+    }
+
+    /// Unload, from memory only, the room-timeline history of every room the
+    /// embedder does not retain (see [`Self::set_room_history_retained`]) once
+    /// it has no subscriber and no running pagination (Koushi #2614).
+    ///
+    /// The store keeps every chunk: the next write access to an unloaded room
+    /// (sync, pagination, subscription, redecryption, …) first reloads its last
+    /// persisted chunk, exactly as after an auto-shrink, and the work is
+    /// followed by a new unload while the room is still not retained. Disabled
+    /// by default, which keeps upstream behaviour. Returns the number of rooms
+    /// unloaded by this call.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub async fn set_unload_unretained_room_history(&self, enabled: bool) -> Result<u64> {
+        self.inner.state.set_unload_unretained_history(enabled).await
+    }
+
+    /// Mark whether the embedder retains `room_id`'s resident history
+    /// (Koushi #2614). Releasing a room unloads it now when eligible. A room
+    /// without a cache yet is unaffected and starts unretained when created.
+    /// Returns whether the room was unloaded by this call.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub async fn set_room_history_retained(
+        &self,
+        room_id: &RoomId,
+        retained: bool,
+    ) -> Result<bool> {
+        self.inner.state.set_room_history_retained(room_id, retained).await
+    }
+
+    /// Unload every eligible unretained room now (Koushi #2614); for
+    /// embedder work that settled without a subscriber drop or a sync
+    /// update, such as an index crawl that paginated. Returns the number of
+    /// rooms unloaded.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub async fn unload_unretained_room_histories(&self) -> Result<u64> {
+        self.inner.state.unload_unretained_history(None).await
     }
 
     /// Return a room-specific view over the [`EventCache`].
@@ -901,6 +965,8 @@ impl EventCacheInner {
                 .await?
                 .handle_left_room_update(left_room_update)
                 .await?;
+            // #2614: sync work for an unretained room is transient.
+            self.state.unload_unretained_history(Some(&room_id)).await?;
         }
 
         // Joined rooms.
@@ -911,6 +977,9 @@ impl EventCacheInner {
                 .await?
                 .handle_joined_room_update(joined_room_update)
                 .await?;
+            // #2614: sync work for an unretained room is transient, also when
+            // the room never had a subscriber whose drop would shrink it.
+            self.state.unload_unretained_history(Some(&room_id)).await?;
         }
 
         // Invited rooms.
