@@ -109,13 +109,21 @@ impl CacheState for RoomStateSelector {
         state.by_room.get_mut(&self.0).and_then(|state_for_room| state_for_room.room.as_mut())
     }
 
-    fn insert_once(&self, state: &mut State, cache_state: Self::Item) -> bool {
+    fn insert_once(&self, state: &mut State, mut cache_state: Self::Item) -> bool {
+        let unload_unretained = state.history_policy.unload_unretained;
         let room = &mut state.by_room.entry(self.0.clone()).or_default().room;
 
         match room {
             Some(_) => false,
             None => {
+                // #2614: a room cache created while unretained history is
+                // unloaded (at startup, or by a lookup) starts as an unloaded
+                // sentinel instead of keeping the last chunk it just read.
+                let unloaded = unload_unretained && cache_state.start_unloaded();
                 room.replace(cache_state);
+                if unloaded {
+                    state.history_policy.unloads += 1;
+                }
 
                 true
             }

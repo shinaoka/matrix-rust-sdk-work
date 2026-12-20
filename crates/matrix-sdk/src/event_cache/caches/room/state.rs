@@ -327,6 +327,31 @@ impl RoomEventCacheState {
             && self.pending_store_only_updates.is_empty()
     }
 
+    /// Start a freshly loaded state unloaded (#2614): the cache is being
+    /// created while unretained history is unloaded, nothing observes it yet
+    /// and nothing is queued for the store, so the chunk it just read is
+    /// dropped without a flush. Returns whether it was unloaded.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub(in super::super::super) fn start_unloaded(&mut self) -> bool {
+        // An empty load holds no payload; unloading it would only cost a
+        // rehydration on the first write.
+        if !self.can_unload_history() || self.room_linked_chunk.events().next().is_none() {
+            return false;
+        }
+        if self
+            .room_linked_chunk
+            .shrink_to_last_reloaded_chunk(None, ChunkIdentifierGenerator::new_from_scratch(), None)
+            .is_err()
+        {
+            return false;
+        }
+        let _ = self.room_linked_chunk.updates_as_vector_diffs();
+        self.history_unloaded = true;
+        self.unread_counts_partial = true;
+        true
+    }
+
     pub(super) fn pending_redactions_for(
         &self,
         event_ids: &[OwnedEventId],

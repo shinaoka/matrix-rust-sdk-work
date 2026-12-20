@@ -34,7 +34,10 @@ use ruma::{OwnedEventId, OwnedRoomId, user_id};
 use crate::{Client, test_utils::client::MockClientBuilder};
 
 async fn client_with_store() -> Client {
-    let event_cache_store = Arc::new(MemoryStore::new());
+    client_on_store(Arc::new(MemoryStore::new())).await
+}
+
+async fn client_on_store(event_cache_store: Arc<MemoryStore>) -> Client {
     MockClientBuilder::new(None)
         .on_builder(move |builder| {
             builder.store_config(
@@ -308,4 +311,37 @@ async fn test_unread_counts_survive_unloading_without_a_resident_receipt() {
     sync_one(&client, 0, 5, 1, true, peer).await;
     sync_one(&client, 0, 6, 1, false, peer).await;
     assert_eq!(unread(), 2);
+}
+
+#[async_test]
+async fn test_room_caches_created_after_a_restart_start_unloaded() {
+    // A restart creates room caches lazily (room list, latest-event lookups)
+    // from the persisted tail. With the policy enabled they must not keep
+    // that tail resident until their next sync update.
+    let store = Arc::new(MemoryStore::new());
+    let rooms: Vec<usize> = (0..6).collect();
+    {
+        let client = client_on_store(store.clone()).await;
+        join(&client, &rooms);
+        sync_rooms(&client, &rooms, 0, 3, true).await;
+        assert_eq!(client.event_cache().unwrap().memory_diagnostics().await.events, 18);
+    }
+
+    let client = client_on_store(store).await;
+    let event_cache = client.event_cache().unwrap();
+    event_cache.set_unload_unretained_room_history(true).await.unwrap();
+    join(&client, &rooms);
+    for &index in &rooms {
+        let _ = event_cache.room(&room(index)).await.unwrap();
+    }
+    let diagnostics = event_cache.memory_diagnostics().await;
+    assert_eq!(diagnostics.rooms, 6);
+    assert_eq!(diagnostics.events, 0, "{diagnostics:?}");
+    assert_eq!(diagnostics.unloaded_rooms, 6);
+
+    // A retained room still gets its persisted tail on subscription.
+    let (cache, _drop) = event_cache.room(&room(2)).await.unwrap();
+    let (events, _subscriber) = cache.subscribe().await.unwrap();
+    let ids: Vec<_> = events.iter().filter_map(|event| event.event_id()).collect();
+    assert_eq!(ids, (0..3).map(|n| event_id(2, n)).collect::<Vec<_>>());
 }
