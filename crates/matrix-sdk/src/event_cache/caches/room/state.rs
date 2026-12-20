@@ -67,7 +67,7 @@ use super::{
         event_linked_chunk::EventLinkedChunk,
         pagination::SharedPaginationStatus,
         read_receipts::{
-            MaybeReceiptEventContent, RoomReadReceiptEventFilter, compute_unread_counts,
+            MaybeReceiptEventContent, RoomReadReceiptEventFilter, compute_unread_counts_with_carry_over,
         },
         subscriber::SubscribersHandle,
     },
@@ -156,6 +156,23 @@ pub struct RoomEventCacheState {
     ///
     /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
     history_unloaded: bool,
+
+    /// Koushi #2614: the room's unread counts cover events that are no longer
+    /// resident, because its history was unloaded at least once since a read
+    /// receipt was last resident. While set, a recount that finds no receipt
+    /// keeps the previous counts and adds only the live events of the batch,
+    /// instead of resetting to the resident events. Cleared when a resident
+    /// receipt makes the counts exact again.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    unread_counts_partial: bool,
+
+    /// Koushi #2614: set while `handle_sync` post-processes its new live
+    /// events, so the carry-over above counts sync events only (never events
+    /// reloaded by pagination or replaced after decryption).
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    post_processing_live_sync_batch: bool,
 }
 
 impl RoomEventCacheState {
@@ -254,6 +271,8 @@ impl RoomEventCacheState {
             gap_snapshot_id: NEXT_GAP_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
             history_retained: false,
             history_unloaded: false,
+            unread_counts_partial: false,
+            post_processing_live_sync_batch: false,
         };
 
         state.rebuild_pending_redactions_with_store(&store_guard).await?;
@@ -814,6 +833,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             .pagination_status
             .set(SharedPaginationStatus::Idle { hit_timeline_start: false });
         self.state.history_unloaded = true;
+        self.state.unread_counts_partial = true;
         Ok(true)
     }
 
@@ -1262,7 +1282,11 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         self.propagate_changes().await?;
 
         // Post-process newly inserted events.
-        self.post_process_upserted_events(events.iter(), read_receipt_event.as_ref()).await?;
+        self.state.post_processing_live_sync_batch = true;
+        let post_processed =
+            self.post_process_upserted_events(events.iter(), read_receipt_event.as_ref()).await;
+        self.state.post_processing_live_sync_batch = false;
+        post_processed?;
 
         if timeline.limited && has_new_gap {
             // If there was a previous batch token for a limited timeline,
@@ -1350,7 +1374,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             }
         }
 
-        self.update_read_receipts(receipt_event).await?;
+        self.update_read_receipts_with_batch(receipt_event, &events).await?;
 
         Ok(())
     }
@@ -1360,6 +1384,16 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     pub async fn update_read_receipts(
         &mut self,
         receipt_event: Option<&ReceiptEventContent>,
+    ) -> Result<(), EventCacheError> {
+        self.update_read_receipts_with_batch(receipt_event, &[]).await
+    }
+
+    /// [`Self::update_read_receipts`], given the events of the batch being
+    /// post-processed (Koushi #2614: needed to carry partial counts over).
+    async fn update_read_receipts_with_batch(
+        &mut self,
+        receipt_event: Option<&ReceiptEventContent>,
+        batch: &[Event],
     ) -> Result<(), EventCacheError> {
         let Some(room) = self.state.weak_room.get() else {
             debug!("can't update read receipts: client's closing");
@@ -1373,15 +1407,24 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         let event_filter =
             RoomReadReceiptEventFilter::new(&self.state, client.state_store(), &self.store).await?;
 
-        compute_unread_counts(
+        // #2614: once unloaded, the counts may cover events that are not
+        // resident; a recount without a resident receipt must not drop them.
+        let carry_over = self.state.unread_counts_partial.then(|| {
+            if self.state.post_processing_live_sync_batch { batch } else { &[][..] }
+        });
+        let receipt_resident = compute_unread_counts_with_carry_over(
             &self.state.own_user_id,
             receipt_event,
             &self.state.room_linked_chunk,
             &event_filter,
             &mut read_receipts,
             self.state.back_pagination_queue.as_ref(),
+            carry_over,
         )
         .await;
+        if receipt_resident {
+            self.state.unread_counts_partial = false;
+        }
 
         if prev_read_receipts != read_receipts {
             // The read receipt has changed! Do a little dance to update the

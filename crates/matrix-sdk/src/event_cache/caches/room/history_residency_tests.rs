@@ -247,3 +247,65 @@ async fn test_redaction_synced_to_an_unloaded_room_is_persisted() {
     assert_eq!(redacted, vec![event_id(0, 1)]);
     assert_eq!(events.len(), 4);
 }
+
+/// Deliver one sync batch to one room, optionally limited (a new gap and
+/// chunk) and optionally sent by `sender`.
+async fn sync_one(
+    client: &Client,
+    index: usize,
+    first: usize,
+    count: usize,
+    limited: bool,
+    sender: &ruma::UserId,
+) {
+    let room_id = room(index);
+    let f = EventFactory::new().room(&room_id).sender(sender);
+    let events = (first..first + count)
+        .map(|n| f.text_msg(format!("synthetic {n}")).event_id(&event_id(index, n)).into_event())
+        .collect();
+    let mut updates = RoomUpdates::default();
+    updates.joined.insert(
+        room_id,
+        JoinedRoomUpdate {
+            timeline: Timeline {
+                limited,
+                prev_batch: limited.then(|| format!("prev-{index}-{first}")),
+                events,
+            },
+            ..Default::default()
+        },
+    );
+    client.event_cache().unwrap().handle_room_updates(updates).await.unwrap();
+}
+
+#[async_test]
+async fn test_unread_counts_survive_unloading_without_a_resident_receipt() {
+    // Without any read receipt, the SDK counts the resident events. Unloading
+    // leaves only the last stored chunk to rehydrate, so a recount must not
+    // forget the unread events of earlier chunks: they stay counted, and
+    // new live events add to them.
+    let client = client_with_store().await;
+    let event_cache = client.event_cache().unwrap();
+    event_cache.set_unload_unretained_room_history(true).await.unwrap();
+    join(&client, &[0]);
+    let peer = user_id!("@peer:example.invalid");
+    let unread = || client.get_room(&room(0)).unwrap().num_unread_messages();
+
+    sync_one(&client, 0, 0, 1, true, peer).await;
+    assert_eq!(unread(), 1);
+    // A limited batch starts a new chunk after a gap.
+    sync_one(&client, 0, 1, 1, true, peer).await;
+    assert_eq!(unread(), 2);
+    // The next batch rehydrates only the last chunk.
+    sync_one(&client, 0, 2, 2, false, peer).await;
+    assert_eq!(unread(), 4, "unread events of unloaded chunks were forgotten");
+    assert_eq!(event_cache.memory_diagnostics().await.events, 0);
+
+    // A resident (implicit) receipt makes the counts exact again.
+    let own = client.user_id().unwrap().to_owned();
+    sync_one(&client, 0, 4, 1, false, &own).await;
+    assert_eq!(unread(), 0);
+    sync_one(&client, 0, 5, 1, true, peer).await;
+    sync_one(&client, 0, 6, 1, false, peer).await;
+    assert_eq!(unread(), 2);
+}

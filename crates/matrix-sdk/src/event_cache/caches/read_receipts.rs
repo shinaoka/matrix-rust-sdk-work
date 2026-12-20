@@ -666,6 +666,39 @@ pub(crate) async fn compute_unread_counts<T>(
 ) where
     T: EventFilter,
 {
+    compute_unread_counts_with_carry_over(
+        user_id,
+        receipt_event,
+        linked_chunk,
+        event_filter,
+        read_receipts,
+        back_pagination_queue,
+        None,
+    )
+    .await;
+}
+
+/// [`compute_unread_counts`], returning whether a resident receipt (explicit
+/// or implicit) anchored the counts.
+///
+/// `carry_over` (Koushi #2614) is `Some` when the previous counts may cover
+/// events that are no longer resident (the room's history was unloaded). If no
+/// resident receipt is found, the previous counts are then kept and only the
+/// given live events are added, instead of resetting to the resident events.
+///
+/// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+pub(crate) async fn compute_unread_counts_with_carry_over<T>(
+    user_id: &UserId,
+    receipt_event: Option<&ReceiptEventContent>,
+    linked_chunk: &EventLinkedChunk,
+    event_filter: &T,
+    read_receipts: &mut ReadReceipts,
+    back_pagination_queue: Option<&BackPaginationQueue>,
+    carry_over: Option<&[TimelineEvent]>,
+) -> bool
+where
+    T: EventFilter,
+{
     debug!(?read_receipts, "Starting");
 
     // If we don't have a latest active receipt for this timeline, try to reload
@@ -709,7 +742,7 @@ pub(crate) async fn compute_unread_counts<T>(
         );
 
         debug!(?read_receipts, "after finding a better receipt");
-        return;
+        return true;
     }
 
     // Request a pagination: we haven't found a better receipt, but we haven't
@@ -724,6 +757,16 @@ pub(crate) async fn compute_unread_counts<T>(
             .collect::<HashSet<_>>();
 
         paginate_for_read_receipt(back_pagination_queue, event_filter.room_id(), targets);
+    }
+
+    // #2614: the previous counts include events that are no longer resident;
+    // keep them and add the live events of this batch only.
+    if let Some(batch) = carry_over {
+        for event in batch.iter().filter(|event| event_filter.filter(event)) {
+            read_receipts.process_event(event, user_id);
+        }
+        debug!(?read_receipts, "no resident receipt; carried partial counts over");
+        return false;
     }
 
     // If we haven't returned at this point, it means we don't have any new
@@ -742,6 +785,7 @@ pub(crate) async fn compute_unread_counts<T>(
     }
 
     debug!(?read_receipts, "no better receipt");
+    false
 }
 
 /// Is the event worth marking a timeline as unread?
