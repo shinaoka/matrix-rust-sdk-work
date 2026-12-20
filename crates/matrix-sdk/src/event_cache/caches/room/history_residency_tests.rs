@@ -208,3 +208,42 @@ async fn wait_for_events(client: &Client, expected: u64) {
         event_cache.memory_diagnostics().await
     );
 }
+
+#[async_test]
+async fn test_redaction_synced_to_an_unloaded_room_is_persisted() {
+    let client = client_with_store().await;
+    let event_cache = client.event_cache().unwrap();
+    event_cache.set_unload_unretained_room_history(true).await.unwrap();
+    join(&client, &[0]);
+    sync_rooms(&client, &[0], 0, 3, true).await;
+    assert_eq!(event_cache.memory_diagnostics().await.events, 0);
+
+    // A redaction arrives by sync while the room is unloaded.
+    let room_id = room(0);
+    let f = EventFactory::new().room(&room_id).sender(user_id!("@peer:example.invalid"));
+    let redaction = f
+        .redaction(event_id(0, 1))
+        .event_id(&OwnedEventId::try_from("$redaction:example.invalid").unwrap())
+        .into_event();
+    let mut updates = RoomUpdates::default();
+    updates.joined.insert(
+        room_id.clone(),
+        JoinedRoomUpdate {
+            timeline: Timeline { limited: false, prev_batch: None, events: vec![redaction] },
+            ..Default::default()
+        },
+    );
+    event_cache.handle_room_updates(updates).await.unwrap();
+    assert_eq!(event_cache.memory_diagnostics().await.events, 0, "unloaded again");
+
+    // Restored from the store: the target is redacted, the others are intact.
+    let (cache, _drop) = event_cache.room(&room_id).await.unwrap();
+    let (events, _subscriber) = cache.subscribe().await.unwrap();
+    let redacted: Vec<_> = events
+        .iter()
+        .filter(|event| event.raw().deserialize().is_ok_and(|event| event.is_redacted()))
+        .filter_map(|event| event.event_id())
+        .collect();
+    assert_eq!(redacted, vec![event_id(0, 1)]);
+    assert_eq!(events.len(), 4);
+}
