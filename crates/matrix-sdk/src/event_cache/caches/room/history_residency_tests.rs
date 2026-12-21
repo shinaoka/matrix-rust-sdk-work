@@ -31,7 +31,13 @@ use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
 use matrix_sdk_test::{async_test, event_factory::EventFactory};
 use ruma::{OwnedEventId, OwnedRoomId, user_id};
 
-use crate::{Client, test_utils::client::MockClientBuilder};
+use crate::{
+    Client,
+    test_utils::{
+        client::MockClientBuilder,
+        mocks::{MatrixMockServer, RoomMessagesResponseTemplate},
+    },
+};
 
 async fn client_with_store() -> Client {
     client_on_store(Arc::new(MemoryStore::new())).await
@@ -196,6 +202,48 @@ async fn test_enabling_the_policy_unloads_existing_idle_rooms_only() {
     assert_eq!(event_cache.set_unload_unretained_room_history(false).await.unwrap(), 0);
     sync_rooms(&client, &rooms, 2, 1, false).await;
     assert_eq!(event_cache.memory_diagnostics().await.events, 9);
+}
+
+#[async_test]
+async fn test_last_subscriber_drop_preserves_pinned_pagination_position() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let event_cache = client.event_cache().unwrap();
+    event_cache.set_unload_unretained_room_history(true).await.unwrap();
+    join(&client, &[0]);
+    sync_rooms(&client, &[0], 2, 1, true).await;
+    let room_id = room(0);
+    let (cache, _handles) = event_cache.room(&room_id).await.unwrap();
+    let (_, subscriber) = cache.subscribe().await.unwrap();
+    assert!(event_cache.pin_room_history(&room_id).await.unwrap());
+
+    let f = EventFactory::new().room(&room_id).sender(user_id!("@peer:example.invalid"));
+    for (from, index, end) in [("prev-0", 1, Some("page-2")), ("page-2", 0, None)] {
+        let mut response = RoomMessagesResponseTemplate::default()
+            .events(vec![f.text_msg("older").event_id(&event_id(0, index))]);
+        response.end = end.map(str::to_owned);
+        server.mock_room_messages().match_from(from).ok(response).mock_once().mount().await;
+    }
+
+    let page = cache.pagination().run_backwards_once(1).await.unwrap();
+    assert_eq!(page.events[0].event_id(), Some(event_id(0, 1).as_ref()));
+    drop(subscriber);
+    // Run the same shrink operation as the drop-notification task, without
+    // relying on that task being scheduled before the next pagination call.
+    assert!(
+        cache
+            .state()
+            .write()
+            .await
+            .unwrap()
+            .auto_shrink_if_no_subscribers()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let page = cache.pagination().run_backwards_once(1).await.unwrap();
+    assert_eq!(page.events[0].event_id(), Some(event_id(0, 0).as_ref()));
+    assert!(event_cache.unpin_room_history(&room_id).await.unwrap());
 }
 
 #[async_test]

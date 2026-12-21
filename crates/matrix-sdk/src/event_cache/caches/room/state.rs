@@ -910,8 +910,8 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         Ok(true)
     }
 
-    /// Automatically shrink the room if there are no more subscribers, as
-    /// indicated by the atomic number of active subscribers.
+    /// Automatically shrink the room if there are no active subscribers or
+    /// history pins.
     #[must_use = "Propagate `VectorDiff` updates via `RoomEventCacheUpdate`"]
     pub async fn auto_shrink_if_no_subscribers(
         &mut self,
@@ -920,9 +920,8 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
         trace!(number_of_subscribers, "received request to auto-shrink");
 
-        if number_of_subscribers == 0 {
-            // There is no more subscribers listening to this cache, we can
-            // shrink the state to its last chunk to save memory.
+        if number_of_subscribers == 0 && self.state.history_pins == 0 {
+            // No subscriber or pinned crawl needs the older resident chunks.
             //
             // In theory, between the condition (`… == 0`) and this instruction,
             // a new subscriber could be created, creating a race, except that
