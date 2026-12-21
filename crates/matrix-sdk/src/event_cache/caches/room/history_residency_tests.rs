@@ -198,6 +198,38 @@ async fn test_enabling_the_policy_unloads_existing_idle_rooms_only() {
     assert_eq!(event_cache.memory_diagnostics().await.events, 9);
 }
 
+#[async_test]
+async fn test_a_pinned_room_survives_sync_updates_and_the_last_unpin_unloads() {
+    let client = client_with_store().await;
+    let event_cache = client.event_cache().unwrap();
+    event_cache.set_unload_unretained_room_history(true).await.unwrap();
+    let rooms: Vec<usize> = (0..2).collect();
+    join(&client, &rooms);
+    sync_rooms(&client, &rooms, 0, 3, true).await;
+    assert_eq!(event_cache.memory_diagnostics().await.events, 0);
+
+    // Background back-pagination pins room 0 (twice: pins are counted). A
+    // sync update rehydrates it and does not unload it again.
+    let (_cache, _drop) = event_cache.room(&room(0)).await.unwrap();
+    assert!(event_cache.pin_room_history(&room(0)).await.unwrap());
+    assert!(event_cache.pin_room_history(&room(0)).await.unwrap());
+    sync_rooms(&client, &rooms, 3, 1, false).await;
+    let diagnostics = event_cache.memory_diagnostics().await;
+    assert_eq!(diagnostics.pinned_rooms, 1, "{diagnostics:?}");
+    assert_eq!(diagnostics.events, 4, "{diagnostics:?}");
+    assert_eq!(diagnostics.pinned_events, 4, "{diagnostics:?}");
+    assert_eq!(diagnostics.unretained_rooms_with_events, 0, "pins are not leaks");
+    assert_eq!(event_cache.unload_unretained_room_histories().await.unwrap(), 0);
+
+    // The first unpin keeps it; the last one unloads it now.
+    event_cache.unpin_room_history(&room(0)).await.unwrap();
+    assert_eq!(event_cache.memory_diagnostics().await.events, 4);
+    event_cache.unpin_room_history(&room(0)).await.unwrap();
+    let diagnostics = event_cache.memory_diagnostics().await;
+    assert_eq!(diagnostics.events, 0, "{diagnostics:?}");
+    assert_eq!(diagnostics.pinned_rooms, 0);
+}
+
 async fn wait_for_events(client: &Client, expected: u64) {
     let event_cache = client.event_cache().unwrap();
     for _ in 0..200 {
