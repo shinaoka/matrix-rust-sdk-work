@@ -268,9 +268,8 @@ where
                 LoadMoreEventsBackwardsOutcome::Events { events, reached_start } => {
                     return Ok(Some(BackPaginationOutcome {
                         reached_start,
-                        // This is a backwards pagination.
-                        // `BackPaginationOutcome` expects events to be in
-                        // “reverse order”.
+                        // This is a backwards pagination. `BackPaginationOutcome` expects
+                        // events to be in “reverse order”.
                         events: events.into_iter().rev().collect(),
                     }));
                 }

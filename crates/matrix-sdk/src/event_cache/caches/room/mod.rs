@@ -1465,8 +1465,7 @@ mod timed_tests {
                     // A gap chunk.
                     Update::NewGapChunk {
                         previous: Some(ChunkIdentifier::new(0)),
-                        // Chunk IDs aren't supposed to be ordered, so use a
-                        // random value here.
+                        // Chunk IDs aren't supposed to be ordered, so use a random value here.
                         new: ChunkIdentifier::new(42),
                         next: None,
                         gap: Gap { token: "comté".to_owned() },
@@ -1616,8 +1615,7 @@ mod timed_tests {
                     // A gap chunk.
                     Update::NewGapChunk {
                         previous: Some(ChunkIdentifier::new(0)),
-                        // Chunk IDs aren't supposed to be ordered, so use a
-                        // random value here.
+                        // Chunk IDs aren't supposed to be ordered, so use a random value here.
                         new: ChunkIdentifier::new(42),
                         next: None,
                         gap: Gap { token: "cheddar".to_owned() },

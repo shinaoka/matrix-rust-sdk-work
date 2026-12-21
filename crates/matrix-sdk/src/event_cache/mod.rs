@@ -95,9 +95,8 @@ pub use self::{
             RoomEventCacheGenericUpdate,
             RoomEventCacheUpdate,
             RoomTimelineSyncObservation,
-            // Matrix desktop fork patch surface: persisted gap
-            // inspection/repair and live-tail refresh are not part of upstream
-            // matrix-sdk.
+            // Matrix desktop fork patch surface: persisted gap inspection/repair
+            // and live-tail refresh are not part of upstream matrix-sdk.
             pagination::{
                 RoomLiveTailRefreshCancellation, RoomLiveTailRefreshDiagnostics,
                 RoomLiveTailRefreshOutcome, RoomLiveTailRefreshResult, RoomPagination,
@@ -319,8 +318,8 @@ impl EventCacheDropHandles {
         Self {
             ignore_user_list_update_task,
             auto_shrink_linked_chunk_task,
-            // It is initialised with `EventCache::initialise_redecryptor`. See
-            // this method to learn more.
+            // It is initialised with `EventCache::initialise_redecryptor`. See this method to learn
+            // more.
             #[cfg(feature = "e2e-encryption")]
             redecryptor: OnceLock::new(),
             thread_subscriber_task,
