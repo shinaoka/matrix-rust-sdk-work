@@ -485,7 +485,8 @@ impl Caches {
             // Account data are not used by any cache.
             account_data: _,
 
-            // Extract the original timeline as it's going to be used by all caches.
+            // Extract the original timeline as it's going to be used by all
+            // caches.
             timeline: original_timeline,
 
             // Extract other data, only useful for the room cache.

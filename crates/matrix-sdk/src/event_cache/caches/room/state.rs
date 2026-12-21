@@ -158,6 +158,14 @@ pub struct RoomEventCacheState {
     /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
     history_unloaded: bool,
 
+    /// Koushi #2614: embedder work that needs the resident linked chunk to
+    /// survive between its own steps (a network history crawl keeps its
+    /// back-pagination position there). Counted; a pinned room never
+    /// unloads.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    history_pins: u32,
+
     /// Koushi #2614: the room's unread counts cover events that are no longer
     /// resident, because its history was unloaded at least once since a read
     /// receipt was last resident. While set, a recount that finds no receipt
@@ -272,6 +280,7 @@ impl RoomEventCacheState {
             gap_snapshot_id: NEXT_GAP_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
             history_retained: false,
             history_unloaded: false,
+            history_pins: 0,
             unread_counts_partial: false,
             post_processing_live_sync_batch: false,
         };
@@ -303,6 +312,7 @@ impl RoomEventCacheState {
             subscribers: self.subscribers_handle.count() as u64,
             history_unloaded: self.history_unloaded,
             history_retained: self.history_retained,
+            history_pinned: self.history_pins > 0,
         }
     }
 
@@ -318,11 +328,21 @@ impl RoomEventCacheState {
         self.history_retained = retained;
     }
 
+    /// Add (`true`) or remove (`false`) one embedder pin (#2614).
+    pub(in super::super::super) fn change_history_pin(&mut self, pin: bool) {
+        self.history_pins = if pin {
+            self.history_pins.saturating_add(1)
+        } else {
+            self.history_pins.saturating_sub(1)
+        };
+    }
+
     /// Whether unloading is allowed now: no subscriber observes the linked
     /// chunk, no pagination is running and nothing is queued for the store.
     pub(in super::super::super) fn can_unload_history(&self) -> bool {
         !self.history_unloaded
             && !self.history_retained
+            && self.history_pins == 0
             && self.subscribers_handle.count() == 0
             && !matches!(self.pagination_status.get(), SharedPaginationStatus::Paginating { .. })
             && self.pending_store_only_updates.is_empty()
@@ -805,6 +825,9 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
             self.state.room_linked_chunk.reset();
             self.propagate_changes().await?;
+            // #2614: the linked chunk is live (empty) again, not an unloaded
+            // sentinel.
+            self.state.history_unloaded = false;
 
             // Reset the pagination state too: pretend we never waited for the
             // initial prev-batch token, and indicate that we're not at the
@@ -818,6 +841,9 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
             return Ok(());
         }
+        // #2614: whichever caller reloaded (rehydration, auto-shrink, a dirty
+        // reload or a clear), the last chunk is resident now.
+        self.state.history_unloaded = false;
 
         // Let pagination observers know that we may have not reached the start
         // of the timeline. This may cancel an ongoing pagination.

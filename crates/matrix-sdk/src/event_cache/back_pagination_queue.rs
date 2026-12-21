@@ -146,7 +146,8 @@ pub(crate) struct BackPaginationHandle {
     /// Cancels the request once every handle sharing it is dropped, unless
     /// disarmed by [`BackPaginationHandle::detach`].
     guard: Arc<DropGuard>,
-    // Only read by `join`, which the consumers awaiting a result are landing with.
+    // Only read by `join`, which the consumers awaiting a result are landing
+    // with.
     #[allow(dead_code)]
     completion: Option<oneshot::Receiver<BackPaginationRunResult>>,
 }

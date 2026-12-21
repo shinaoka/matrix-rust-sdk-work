@@ -54,7 +54,7 @@ use tokio::sync::{
     broadcast::{Receiver, Sender, channel},
     mpsc,
 };
-use tracing::{info, instrument, trace};
+use tracing::{info, instrument, trace, warn};
 
 use crate::{
     Client,
@@ -95,8 +95,9 @@ pub use self::{
             RoomEventCacheGenericUpdate,
             RoomEventCacheUpdate,
             RoomTimelineSyncObservation,
-            // Matrix desktop fork patch surface: persisted gap inspection/repair
-            // and live-tail refresh are not part of upstream matrix-sdk.
+            // Matrix desktop fork patch surface: persisted gap
+            // inspection/repair and live-tail refresh are not part of upstream
+            // matrix-sdk.
             pagination::{
                 RoomLiveTailRefreshCancellation, RoomLiveTailRefreshDiagnostics,
                 RoomLiveTailRefreshOutcome, RoomLiveTailRefreshResult, RoomPagination,
@@ -318,8 +319,8 @@ impl EventCacheDropHandles {
         Self {
             ignore_user_list_update_task,
             auto_shrink_linked_chunk_task,
-            // It is initialised with `EventCache::initialise_redecryptor`. See this method to learn
-            // more.
+            // It is initialised with `EventCache::initialise_redecryptor`. See
+            // this method to learn more.
             #[cfg(feature = "e2e-encryption")]
             redecryptor: OnceLock::new(),
             thread_subscriber_task,
@@ -398,6 +399,9 @@ pub struct EventCacheRoomMemoryCounters {
     pub history_unloaded: bool,
     /// #2614: the embedder retains this room's resident history.
     pub history_retained: bool,
+    /// #2614: embedder work holds at least one pin on this room's resident
+    /// history (it never unloads while pinned).
+    pub history_pinned: bool,
 }
 
 /// Content-free aggregate snapshot of the event cache's resident room-timeline
@@ -436,8 +440,13 @@ pub struct EventCacheMemoryDiagnostics {
     /// #2614: of those, rooms with no subscriber (idle payload that the
     /// policy should have unloaded once work settled).
     pub unretained_idle_rooms_with_events: u64,
-    /// #2614: resident events held by rooms not retained by the embedder.
+    /// #2614: resident events held by rooms not retained by the embedder
+    /// (pinned rooms excluded, see `pinned_events`).
     pub unretained_events: u64,
+    /// #2614: rooms with at least one embedder pin (temporary work).
+    pub pinned_rooms: u64,
+    /// #2614: resident events of pinned rooms the embedder does not retain.
+    pub pinned_events: u64,
     /// #2614: lifetime count of history unloads.
     pub history_unloads: u64,
     /// #2614: lifetime count of rehydrations from the store after an unload.
@@ -653,6 +662,26 @@ impl EventCache {
         retained: bool,
     ) -> Result<bool> {
         self.inner.state.set_room_history_retained(room_id, retained).await
+    }
+
+    /// Pin `room_id`'s resident history for embedder work that must keep it
+    /// between its own steps, such as a network history crawl whose
+    /// back-pagination position lives in the resident linked chunk (Koushi
+    /// #2614). Pins are counted; each must be released with
+    /// [`Self::unpin_room_history`]. Returns `false` when the room has no
+    /// cache yet (create it with [`Self::room`] first).
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub async fn pin_room_history(&self, room_id: &RoomId) -> Result<bool> {
+        self.inner.state.change_room_history_pin(room_id, true).await
+    }
+
+    /// Release one pin taken by [`Self::pin_room_history`]; the last release
+    /// unloads the room now when it is unretained and idle (Koushi #2614).
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub async fn unpin_room_history(&self, room_id: &RoomId) -> Result<bool> {
+        self.inner.state.change_room_history_pin(room_id, false).await
     }
 
     /// Unload every eligible unretained room now (Koushi #2614); for
@@ -965,8 +994,11 @@ impl EventCacheInner {
                 .await?
                 .handle_left_room_update(left_room_update)
                 .await?;
-            // #2614: sync work for an unretained room is transient.
-            self.state.unload_unretained_history(Some(&room_id)).await?;
+            // #2614: sync work for an unretained room is transient. A failed
+            // unload must not drop the rest of the sync response.
+            if let Err(err) = self.state.unload_unretained_history(Some(&room_id)).await {
+                warn!(%room_id, ?err, "Failed to unload unretained room history");
+            }
         }
 
         // Joined rooms.
@@ -978,8 +1010,11 @@ impl EventCacheInner {
                 .handle_joined_room_update(joined_room_update)
                 .await?;
             // #2614: sync work for an unretained room is transient, also when
-            // the room never had a subscriber whose drop would shrink it.
-            self.state.unload_unretained_history(Some(&room_id)).await?;
+            // the room never had a subscriber whose drop would shrink it. A
+            // failed unload must not drop the rest of the sync response.
+            if let Err(err) = self.state.unload_unretained_history(Some(&room_id)).await {
+                warn!(%room_id, ?err, "Failed to unload unretained room history");
+            }
         }
 
         // Invited rooms.

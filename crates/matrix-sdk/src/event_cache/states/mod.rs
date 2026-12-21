@@ -91,6 +91,11 @@ struct StateLockInner {
     ///
     /// Please see inline comment of [`Self::read`] to understand why it exists.
     state_lock_upgrade_mutex: Mutex<()>,
+
+    /// Koushi #2614: mirror of `HistoryResidencyPolicy::unload_unretained`,
+    /// read without the state and store locks so the policy costs nothing
+    /// while it is disabled (upstream default).
+    unload_unretained_hint: std::sync::atomic::AtomicBool,
 }
 
 impl StateLock {
@@ -104,6 +109,7 @@ impl StateLock {
                     history_policy: HistoryResidencyPolicy::default(),
                 }),
                 state_lock_upgrade_mutex: Mutex::new(()),
+                unload_unretained_hint: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -238,8 +244,14 @@ impl StateLock {
                 if room_counters.history_unloaded {
                     counters.unloaded_rooms += 1;
                 }
+                if room_counters.history_pinned {
+                    counters.pinned_rooms += 1;
+                }
                 if room_counters.history_retained {
                     counters.retained_rooms += 1;
+                } else if room_counters.history_pinned {
+                    counters.pinned_events =
+                        counters.pinned_events.saturating_add(room_counters.events);
                 } else if room_counters.events > 0 {
                     counters.unretained_rooms_with_events += 1;
                     counters.unretained_events =
@@ -316,6 +328,7 @@ impl StateLock {
     pub(super) async fn set_unload_unretained_history(&self, enabled: bool) -> Result<u64> {
         let mut guard = self.write().await?;
         guard.state.history_policy.unload_unretained = enabled;
+        self.inner.unload_unretained_hint.store(enabled, std::sync::atomic::Ordering::Release);
         if enabled { guard.unload_eligible_rooms(None).await } else { Ok(0) }
     }
 
@@ -341,12 +354,39 @@ impl StateLock {
         Ok(guard.unload_eligible_rooms(Some(room_id)).await? > 0)
     }
 
+    /// Add or remove one embedder pin on a room's resident history (#2614).
+    /// Removing the last pin unloads the room now when it is eligible.
+    /// Returns `false` when the room has no cache (nothing to pin).
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub(super) async fn change_room_history_pin(
+        &self,
+        room_id: &RoomId,
+        pin: bool,
+    ) -> Result<bool> {
+        let mut guard = self.write().await?;
+        let Some(room) = guard.state.by_room.get_mut(room_id).and_then(|state| state.room.as_mut())
+        else {
+            return Ok(false);
+        };
+        room.change_history_pin(pin);
+        if !pin {
+            guard.unload_eligible_rooms(Some(room_id)).await?;
+        }
+        Ok(true)
+    }
+
     /// Unload one room (or every room) whose history is not retained, has no
     /// subscriber and no running pagination, when the policy is enabled
     /// (#2614). Returns the number of rooms unloaded.
     ///
     /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
     pub(super) async fn unload_unretained_history(&self, room_id: Option<&RoomId>) -> Result<u64> {
+        // Disabled (the upstream default): take neither the state nor the
+        // store lock.
+        if !self.inner.unload_unretained_hint.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(0);
+        }
         let mut guard = self.write().await?;
         guard.unload_eligible_rooms(room_id).await
     }
