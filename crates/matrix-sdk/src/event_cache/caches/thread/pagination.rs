@@ -143,9 +143,14 @@ impl PaginatedCache for ThreadEventCacheWrapper {
                 }
 
                 // Otherwise, start back-pagination from the end of the thread.
+                //
+                // Don't wait for sync to provide a previous-batch token first:
+                // `/relations` doesn't need one to start from the end, a sync
+                // may never provide one for this thread, and events that are
+                // already known are deduplicated.
                 return Ok(LoadMoreEventsBackwardsOutcome::Gap {
                     prev_token: None,
-                    waited_for_initial_prev_token: state.waited_for_initial_prev_token(),
+                    waited_for_initial_prev_token: true,
                 });
             }
 
