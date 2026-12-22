@@ -425,6 +425,13 @@ impl SearchIndexGuard<'_> {
         index.bulk_execute(operations)
     }
 
+    /// Merge a room's index into a single segment, once its history is indexed.
+    ///
+    /// See [`RoomIndex::merge_segments`].
+    pub fn merge_segments(&mut self, room_id: &RoomId) -> Result<(), IndexError> {
+        self.index_map.get_mut(room_id).map_or(Ok(()), RoomIndex::merge_segments)
+    }
+
     /// Search a [`Room`]'s index for the query and return at most
     /// max_number_of_results results.
     pub(crate) fn search(

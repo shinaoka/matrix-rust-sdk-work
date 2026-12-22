@@ -6,44 +6,85 @@ use std::{
     mem,
 };
 
-use ruma::{EventId, OwnedEventId};
+use ruma::EventId;
 use sha2::{Digest, Sha256};
 use tantivy::{directory::CompositeFile, index::SegmentComponent, termdict::TermDictionary};
 
 use super::{IndexableEvent, RoomIndex, RoomIndexOperation};
 use crate::{error::IndexError, schema::MatrixSearchIndexSchema as _};
 
-// Both the live indexer and a catch-up page can deliver the same recent roots.
-// Eviction costs a normal write and never changes search results.
-const MAX_RECENT_ROOTS: usize = 32;
+// The live indexer and a crawl page deliver the same events, in different
+// orders and batches, so this has to exceed the largest page plus some live
+// traffic. Eviction costs a normal write and never changes search results.
+const MAX_RECENT_ROOTS: usize = 256;
+
+/// Enough of a SHA-256 to tell events apart; every open room keeps up to
+/// [`MAX_RECENT_ROOTS`] receipts of three.
+type Fingerprint = [u8; 16];
+
+fn fingerprint(hash: Sha256) -> Fingerprint {
+    let mut short = Fingerprint::default();
+    short.copy_from_slice(&hash.finalize()[..16]);
+    short
+}
+
+fn id_fingerprint(id: &EventId) -> Fingerprint {
+    fingerprint(Sha256::new_with_prefix(id.as_bytes()))
+}
 
 #[derive(Default)]
 pub(super) struct RecentRoots {
     commit_token: Option<String>,
-    documents: VecDeque<(OwnedEventId, [u8; 32])>,
+    documents: VecDeque<Receipt>,
 }
 
-impl RoomIndexOperation {
-    pub(super) fn canonical_root(&self) -> Option<&IndexableEvent> {
-        match self {
-            Self::Edit(root, doc) if root == &doc.event_id && root == &doc.original_event_id => {
-                Some(doc)
+/// What the index holds for `root` since our own last write to it.
+struct Receipt {
+    root: Fingerprint,
+    event_id: Fingerprint,
+    /// Its only document, or `None` if it has none.
+    document: Option<Fingerprint>,
+}
+
+/// An operation that sets everything the index holds for `root`.
+#[derive(Clone, Copy)]
+struct Refresh<'a> {
+    root: &'a EventId,
+    document: Option<&'a IndexableEvent>,
+    /// [`RoomIndexOperation::Add`] never replaces a document.
+    keep_existing: bool,
+}
+
+impl<'a> Refresh<'a> {
+    fn new(operation: &'a RoomIndexOperation) -> Option<Self> {
+        let (root, document, keep_existing) = match operation {
+            RoomIndexOperation::Add(doc) if doc.event_id == doc.original_event_id => {
+                (&doc.event_id, Some(doc), true)
             }
-            _ => None,
-        }
+            RoomIndexOperation::Edit(root, doc) if root == &doc.original_event_id => {
+                (root, Some(doc), false)
+            }
+            RoomIndexOperation::Remove(root) => (root, None, false),
+            _ => return None,
+        };
+        Some(Self { root, document, keep_existing })
+    }
+
+    fn event_id(&self) -> &'a EventId {
+        self.document.map_or(self.root, |doc| &doc.event_id)
     }
 }
 
 impl IndexableEvent {
-    // The cache key already identifies both ID fields. Match every other input
+    // The receipt already identifies both ID fields. Match every other input
     // to make_doc without retaining bodies, and delimit variable-width fields.
-    fn root_fingerprint(&self) -> [u8; 32] {
+    fn root_fingerprint(&self) -> Fingerprint {
         let mut hash = Sha256::new();
         hash.update(self.timestamp.map_or(0, |ts| u64::from(ts.get())).to_be_bytes());
         hash.update((self.sender.as_str().len() as u64).to_be_bytes());
         hash.update(self.sender.as_bytes());
         hash.update(self.body.as_bytes());
-        hash.finalize().into()
+        fingerprint(hash)
     }
 }
 
@@ -52,11 +93,9 @@ impl RoomIndex {
     // Inspect one segment's .term at a time, without opening postings or
     // positions. Deleted terms can only cause an unnecessary replacement.
     // Missing fields or unreadable dictionaries must never prove absence.
-    fn absent_roots<'a>(
-        &self,
-        roots: impl Iterator<Item = &'a IndexableEvent>,
-    ) -> Option<HashSet<&'a EventId>> {
-        let mut absent: HashSet<&EventId> = roots.map(|doc| doc.event_id.as_ref()).collect();
+    fn absent_ids<'a>(&self, refreshes: &[Refresh<'a>]) -> Option<HashSet<&'a EventId>> {
+        let mut absent: HashSet<&EventId> =
+            refreshes.iter().flat_map(|refresh| [refresh.root, refresh.event_id()]).collect();
         for segment in self.index.searchable_segments().ok()? {
             let file = segment.open_read(SegmentComponent::Terms).ok()?;
             let fields = CompositeFile::open(&file).ok()?;
@@ -71,40 +110,25 @@ impl RoomIndex {
         Some(absent)
     }
 
-    // Add is first-write-wins. Only bypass its reader when every ID is
-    // distinct, absent and self-rooted. Otherwise use the normal batch.
-    pub(super) fn append_fresh(
-        &self,
-        writer: &super::SearchIndexWriter,
-        operations: &[RoomIndexOperation],
-    ) -> Result<bool, IndexError> {
-        let roots = operations.iter().filter_map(|op| match op {
-            RoomIndexOperation::Add(doc) if doc.event_id == doc.original_event_id => Some(doc),
-            _ => None,
-        });
-        if operations.is_empty() || roots.clone().count() != operations.len() {
-            return Ok(false);
-        }
-        if self.absent_roots(roots.clone()).is_none_or(|ids| ids.len() != operations.len()) {
-            return Ok(false);
-        }
-        for doc in roots {
-            Self::execute_with_retry(
-                || {
-                    writer.add(self.schema.make_doc(doc.clone())?)?;
-                    Ok(())
-                },
-                5,
-            )?;
-        }
-        Ok(true)
-    }
-
-    pub(super) fn refresh_roots<'a>(
+    /// Execute the operations without building a reader, leaving out those that
+    /// repeat what this index wrote recently.
+    ///
+    /// Returns `false`, having written nothing, for a batch that needs the
+    /// reader.
+    pub(super) fn refresh_roots(
         &mut self,
-        roots: impl Iterator<Item = &'a IndexableEvent> + Clone,
+        operations: &[RoomIndexOperation],
         wait_for_merges: bool,
-    ) -> Result<(), IndexError> {
+    ) -> Result<bool, IndexError> {
+        let Some(refreshes) = operations
+            .iter()
+            .filter(|operation| !matches!(operation, RoomIndexOperation::Noop))
+            .map(Refresh::new)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(false);
+        };
+
         let mut writer = self.writer()?;
         let mut recent = mem::take(&mut self.recent_roots);
 
@@ -118,35 +142,57 @@ impl RoomIndex {
 
         let mut absent = None;
         let mut changed = false;
-        for doc in roots.clone() {
-            let digest = doc.root_fingerprint();
-            if let Some(pos) = recent.documents.iter().position(|(id, _)| id == &doc.event_id) {
-                if recent.documents[pos].1 == digest {
-                    continue;
-                }
-                recent.documents.remove(pos);
+        for refresh in &refreshes {
+            let root = id_fingerprint(refresh.root);
+            let event_id = id_fingerprint(refresh.event_id());
+            let receipt = recent.documents.iter().find(|receipt| receipt.root == root);
+            let document = refresh.document.map(IndexableEvent::root_fingerprint);
+            if receipt.is_some_and(|receipt| {
+                (receipt.event_id == event_id && receipt.document == document)
+                    || (refresh.keep_existing && receipt.document.is_some())
+            }) {
+                continue;
             }
+            let removed = receipt.is_some_and(|receipt| receipt.document.is_none());
 
             // Defer the check until a real write. Consume each proof once:
             // another version in this batch or a retry must replace it.
             let fresh =
-                absent.get_or_insert_with(|| self.absent_roots(roots.clone()).unwrap_or_default());
+                absent.get_or_insert_with(|| self.absent_ids(&refreshes).unwrap_or_default());
+            if refresh.keep_existing && !removed && !fresh.contains(refresh.root) {
+                // Only a reader can tell whether there is a document to keep.
+                // Dropping the writer discards what this batch staged.
+                return Ok(false);
+            }
+            if refresh.document.is_none() && fresh.contains(refresh.root) {
+                continue;
+            }
             Self::execute_with_retry(
                 || {
-                    let replacement = self.schema.make_doc(doc.clone())?;
-                    if !fresh.remove::<EventId>(&doc.event_id) {
-                        writer.remove(&doc.event_id);
+                    let replacement = refresh
+                        .document
+                        .map(|doc| self.schema.make_doc(doc.clone()))
+                        .transpose()?;
+                    for id in HashSet::from([refresh.root, refresh.event_id()]) {
+                        if !fresh.remove(id) {
+                            writer.remove(id);
+                        }
                     }
-                    writer.add(replacement)?;
+                    if let Some(replacement) = replacement {
+                        writer.add(replacement)?;
+                    }
                     Ok(())
                 },
                 5,
             )?;
 
+            recent.documents.retain(|receipt| {
+                ![receipt.root, receipt.event_id].iter().any(|id| *id == root || *id == event_id)
+            });
             if recent.documents.len() == MAX_RECENT_ROOTS {
                 recent.documents.pop_front();
             }
-            recent.documents.push_back((doc.event_id.clone(), digest));
+            recent.documents.push_back(Receipt { root, event_id, document });
             changed = true;
         }
 
@@ -161,6 +207,20 @@ impl RoomIndex {
         // Any error above drops the provisional receipts. A replay can always
         // rebuild them from a successful write.
         self.recent_roots = recent;
+        Ok(true)
+    }
+
+    /// Merge this index into a single segment, once its history is indexed.
+    ///
+    /// Commits only merge every few segments, because merging after each one
+    /// rewrites the room for every page. Opening an index opens every file of
+    /// every segment though, so do it once at the end.
+    pub fn merge_segments(&mut self) -> Result<(), IndexError> {
+        let writer = self.writer()?;
+        let segments = self.index.searchable_segment_ids()?;
+        if segments.len() > 1 {
+            writer.merge(&segments)?;
+        }
         Ok(())
     }
 }
