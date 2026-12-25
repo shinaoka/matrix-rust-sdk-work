@@ -28,7 +28,10 @@ use eyeball::SharedObservable;
 use eyeball_im::VectorDiff;
 use matrix_sdk_base::{
     RoomInfoNotableUpdateReasons, apply_redaction,
-    event_cache::{Event, Gap, store::EventCacheStoreLockGuard},
+    event_cache::{
+        Event, Gap,
+        store::{EventCacheStoreError, EventCacheStoreLockGuard},
+    },
     linked_chunk::{
         ChunkContent, ChunkIdentifierGenerator, LinkedChunkId, OwnedLinkedChunkId, Position,
         Update, lazy_loader,
@@ -465,11 +468,23 @@ impl RoomEventCacheState {
             let Some(redaction) = redaction else {
                 continue;
             };
-            let Some((location, mut target)) =
-                find_event(&target_id, &self.room_id, &self.room_linked_chunk, store).await?
-            else {
-                continue;
-            };
+            let (location, mut target) =
+                match find_event(&target_id, &self.room_id, &self.room_linked_chunk, store).await {
+                    Ok(Some(found)) => found,
+                    Ok(None) => continue,
+                    // The target is stored but can't be decoded. Keep its
+                    // redaction pending: failing here would fail every sync for
+                    // this room.
+                    Err(EventCacheError::Storage(
+                        err @ (EventCacheStoreError::Encryption(_)
+                        | EventCacheStoreError::Serialization(_)
+                        | EventCacheStoreError::InvalidData { .. }),
+                    )) => {
+                        error!("skipping a redacted event that can't be decoded: {err}");
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
 
             if !Self::apply_redaction_to_event(&mut target, &redaction, &self.room_version_rules) {
                 continue;

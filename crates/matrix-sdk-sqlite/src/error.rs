@@ -182,6 +182,8 @@ impl From<Error> for EventCacheStoreError {
     fn from(e: Error) -> Self {
         match e {
             Error::Encryption(e) => EventCacheStoreError::Encryption(Arc::new(e)),
+            Error::Json(e) => EventCacheStoreError::Serialization(Arc::new(e)),
+            Error::Decode(e) => EventCacheStoreError::InvalidData { details: e.to_string() },
             e => EventCacheStoreError::backend(e),
         }
     }

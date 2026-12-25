@@ -2124,6 +2124,12 @@ impl EventCacheStore for SqliteEventCacheStore {
 
         let encryption = self.encryption.clone();
 
+        // Redactions are read all at once whenever a room's cache is created.
+        // One row that can't be decoded must not hide the other redactions, nor
+        // make the cache, and thus every sync for the room, fail. Other events
+        // keep reporting the error.
+        let skip_undecodable = event_type == Some("m.room.redaction");
+
         let hashed_room_id = self.encryption.encode_room_id(keys::EVENTS, room_id);
         let hashed_event_type = event_type.map(|e| self.encryption.encode_key(keys::EVENTS, e));
         let hashed_session_id = session_id.map(|s| self.encryption.encode_key(keys::EVENTS, s));
@@ -2156,12 +2162,19 @@ impl EventCacheStore for SqliteEventCacheStore {
 
                 let mut statement = txn.prepare(query)?;
 
-                statement
-                    .query_map(keys, |row| row.get::<_, Vec<u8>>(0))?
-                    .map(|maybe_encoded_event| {
-                        encryption.decode_event(&maybe_encoded_event?)
-                    })
-                    .collect::<Result<Vec<_>>>()
+                let mut events = Vec::new();
+
+                for encoded_event in statement.query_map(keys, |row| row.get::<_, Vec<u8>>(0))? {
+                    match encryption.decode_event(&encoded_event?) {
+                        Ok(event) => events.push(event),
+                        Err(err) if skip_undecodable => {
+                            error!("skipping a stored redaction that can't be decoded: {err}");
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+
+                Ok(events)
             })
             .await
     }
