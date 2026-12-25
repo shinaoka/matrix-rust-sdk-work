@@ -609,7 +609,14 @@ async fn test_latest_event_few_rooms() -> Result<()> {
     // - Create another client for that same user, and sync.
     // - Check that each room has their own latest event.
 
-    let bob = TestClientBuilder::new("bob").use_sqlite().build().await?;
+    // Sliding Sync can put the reaction and its original on opposite sides
+    // of a gap. Enable the backfill used by the latest-event subscriber so
+    // the test also works when the server delivers that shape.
+    let bob = TestClientBuilder::new("bob")
+        .use_sqlite()
+        .enable_automatic_back_pagination()
+        .build()
+        .await?;
 
     // Spawn sync for bob.
     let bob_sync_service = SyncService::builder(bob.clone()).build().await?;
@@ -710,6 +717,7 @@ async fn test_latest_event_few_rooms() -> Result<()> {
     let bob_user_id = bob.user_id().unwrap().to_owned();
     let bob2 = TestClientBuilder::with_exact_username(bob_user_id.localpart().to_owned())
         .use_sqlite()
+        .enable_automatic_back_pagination()
         .build()
         .await?;
 
