@@ -42,7 +42,7 @@ use matrix_sdk_base::{
     linked_chunk::OwnedLinkedChunkId,
 };
 use matrix_sdk_common::{linked_chunk::ChunkIdentifier, serde_helpers::extract_thread_root};
-use ruma::{OwnedEventId, OwnedRoomId, RoomId, UInt, api::Direction};
+use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, UInt, api::Direction};
 use tokio::sync::broadcast::{Receiver, Sender};
 use tracing::{instrument, trace};
 
@@ -58,7 +58,7 @@ use super::{
     },
     TimelineVectorDiffs,
     event_linked_chunk::EventLinkedChunk,
-    room::{EventLocalWindow, StoredEnd, StoredNeighbour, stored_late_relations, stored_neighbour},
+    room::{aggregation_target, EventLocalWindow, StoredEnd, StoredNeighbour, stored_late_relations, stored_neighbour},
 };
 use crate::{
     Room,
@@ -184,10 +184,12 @@ impl EventFocusedCacheState {
     /// Build the linked chunk from a contiguous window of the room cache,
     /// instead of asking the server for the same context.
     ///
+    /// A focused event that is part of a thread names its root, so the thread's
+    /// events of the window are enough to start from (Koushi #2713).
+    ///
     /// Returns `None` when the server's view is still needed, leaving the
-    /// caller to fall back to `/context`: a forced-thread timeline, and a
-    /// focused event that is itself part of a thread, both need `/context` to
-    /// locate the thread root and to know which events belong to the thread.
+    /// caller to fall back to `/context`: a forced-thread timeline needs it to
+    /// locate the thread root.
     ///
     /// The two tokens of the window become the front and back gaps, so both
     /// pagination directions keep working exactly as after a `/context` start.
@@ -203,34 +205,38 @@ impl EventFocusedCacheState {
 
         let focused_event = window.events.get(window.target_index)?;
 
-        // The room cache's window is the room's timeline, not the thread's: a
-        // threaded focused event must still go through `/context` to find its
-        // root and to keep only the thread's events.
-        if extract_thread_root(focused_event.raw()).is_some() {
-            trace!("the focused event belongs to a thread, /context is required");
-            return None;
-        }
+        let thread_root = extract_thread_root(focused_event.raw());
 
         let stage = crate::event_cache::focused_diagnostics::Stage::new("local_seed");
 
         let mut events = window.events;
+        let (mut prev_token, mut older_in_store) = (window.prev_token, window.older_in_store);
 
-        if hide_thread_events {
+        if let Some(thread_root) = &thread_root {
+            events = thread_events(thread_root, events, HashSet::new());
+            if contains_event(&events, thread_root) {
+                // The thread starts here.
+                (prev_token, older_in_store) = (None, None);
+            }
+        } else if hide_thread_events {
             events.retain(|event| extract_thread_root(event.raw()).is_none());
         }
 
         let local_events = events.len();
 
         // An end that continues in the store has a gap too, without a token.
-        let prev_token = window.prev_token.or(window.older_in_store.is_some().then(String::new));
+        let prev_token = prev_token.or(older_in_store.is_some().then(String::new));
         let next_token = window.next_token.or(window.newer_in_store.is_some().then(String::new));
-        self.stored_prev = window.older_in_store;
+        self.stored_prev = older_in_store;
         self.stored_next = window.newer_in_store;
 
         let has_prev = prev_token.is_some();
         let has_next = next_token.is_some();
 
-        self.pagination_mode = EventFocusedPaginationMode::Room { hide_thread_events };
+        self.pagination_mode = match thread_root {
+            Some(thread_root) => EventFocusedPaginationMode::Thread { thread_root },
+            None => EventFocusedPaginationMode::Room { hide_thread_events },
+        };
         self.add_initial_events_with_gaps(events.clone(), prev_token, next_token);
         self.propagate_changes();
 
@@ -516,6 +522,8 @@ impl EventFocusedCacheState {
     ///
     /// When the store doesn't know anymore, this asks the server for a token to
     /// continue from the same event.
+    ///
+    /// For a thread, chunks without any of its events are passed over.
     async fn read_stored_page(
         &self,
         room: &Room,
@@ -523,15 +531,39 @@ impl EventFocusedCacheState {
         end: &StoredEnd,
         direction: Direction,
     ) -> Result<StoredPage> {
-        Ok(match stored_neighbour(store, room.room_id(), end.chunk, direction).await? {
+        let known_ids = || {
+            self.chunk
+                .events()
+                .filter_map(|(_, event)| event.event_id().map(ToOwned::to_owned))
+                .collect::<HashSet<_>>()
+        };
+        let mut end = end.clone();
+        let neighbour = loop {
+            let neighbour =
+                stored_neighbour(store, room.room_id(), end.chunk, direction).await?;
+            let EventFocusedPaginationMode::Thread { thread_root } = &self.pagination_mode else {
+                break neighbour;
+            };
+            let StoredNeighbour::Events { events, end: next } = neighbour else {
+                break neighbour;
+            };
+            let events = thread_events(thread_root, events, known_ids());
+            match next {
+                Some(next) if events.is_empty() => end = next,
+                // The thread starts here.
+                _ if direction == Direction::Backward && contains_event(&events, thread_root) => {
+                    break StoredNeighbour::Events { events, end: None };
+                }
+                next => break StoredNeighbour::Events { events, end: next },
+            }
+        };
+
+        Ok(match neighbour {
             StoredNeighbour::Events { mut events, end } => {
-                let known = self
-                    .chunk
-                    .events()
-                    .map(|(_, event)| event)
-                    .chain(&events)
-                    .filter_map(|event| event.event_id().map(ToOwned::to_owned))
-                    .collect();
+                let mut known = known_ids();
+                known.extend(
+                    events.iter().filter_map(|event| event.event_id().map(ToOwned::to_owned)),
+                );
                 events.extend(stored_late_relations(store, room.room_id(), &events, known).await?);
 
                 StoredPage::Events { events, end }
@@ -730,6 +762,29 @@ impl EventFocusedCacheState {
     }
 }
 
+/// Keep the events of a thread: its root, its replies, and what changes the
+/// display of these or of the `known` events, such as an edit.
+fn thread_events(
+    thread_root: &EventId,
+    mut events: Vec<Event>,
+    mut known: HashSet<OwnedEventId>,
+) -> Vec<Event> {
+    events.retain(|event| {
+        let event_id = event.event_id();
+        let in_thread = event_id == Some(thread_root)
+            || extract_thread_root(event.raw()).as_deref() == Some(thread_root);
+        if in_thread {
+            known.extend(event_id.map(ToOwned::to_owned));
+        }
+        in_thread || aggregation_target(event).is_some_and(|target| known.contains(&target))
+    });
+    events
+}
+
+fn contains_event(events: &[Event], event_id: &EventId) -> bool {
+    events.iter().any(|event| event.event_id() == Some(event_id))
+}
+
 /// The result of [`EventFocusedCacheState::read_stored_page`].
 enum StoredPage {
     /// Events of the store, and where to continue from after them.
@@ -918,11 +973,11 @@ pub type EventFocusedCacheUpdateSender = Sender<TimelineVectorDiffs>;
 mod tests {
     use matrix_sdk_base::RoomState;
     use matrix_sdk_test::{async_test, event_factory::EventFactory};
-    use ruma::{EventId, event_id, room_id, user_id};
+    use ruma::{event_id, room_id, user_id};
 
     use super::{
-        EventFocusThreadMode, EventFocusedCacheState, EventFocusedPaginationMode, EventLocalWindow,
-        LinkedChunkUpdateSender,
+        EventFocusThreadMode, EventFocusedCacheState, EventFocusedPaginationMode, EventId,
+        EventLocalWindow, LinkedChunkUpdateSender,
     };
     use crate::{
         event_cache::caches::event_linked_chunk::EventLinkedChunk, room::WeakRoom,
@@ -1051,25 +1106,29 @@ mod tests {
         assert!(state.last_chunk_as_gap().is_none());
     }
 
-    /// Threads keep their server-side initialization: the room's window is the
-    /// room's timeline, not the thread's.
+    /// A threaded target starts from the thread's events of the window; the
+    /// tokens of the window continue the thread. A forced thread keeps its
+    /// server-side initialization.
     #[async_test]
-    async fn test_a_threaded_target_keeps_context() {
+    async fn test_a_threaded_target_keeps_only_its_thread() {
         let mut automatic =
             state(EventFocusThreadMode::Automatic { hide_threaded_events: false }, event_id!("$2"))
                 .await;
 
-        assert!(
-            automatic
-                .seed_from_local_window(window(
-                    &[("$1".to_owned(), false), ("$2".to_owned(), true)],
-                    1,
-                    Some("older"),
-                    Some("newer"),
-                ))
-                .is_none(),
-            "a threaded focused event needs /context to find its root"
-        );
+        let result = automatic
+            .seed_from_local_window(window(
+                &[("$1".to_owned(), false), ("$2".to_owned(), true)],
+                1,
+                Some("older"),
+                Some("newer"),
+            ))
+            .expect("the window is usable");
+        assert_eq!(event_ids(result.events), ["$2"]);
+        assert!(result.has_prev && result.has_next);
+        assert!(matches!(
+            &automatic.pagination_mode,
+            EventFocusedPaginationMode::Thread { thread_root } if thread_root == "$thread_root"
+        ));
 
         let mut forced = state(EventFocusThreadMode::ForceThread, event_id!("$2")).await;
 

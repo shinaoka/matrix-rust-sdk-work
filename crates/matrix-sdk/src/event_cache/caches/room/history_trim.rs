@@ -24,7 +24,8 @@ use super::super::event_linked_chunk::EventLinkedChunk;
 /// How much history a displayed room may keep in memory.
 #[derive(Clone, Debug)]
 pub struct RoomHistoryTrimOptions {
-    /// Trim when more events than this are loaded.
+    /// Trim when more events than this are loaded. Whatever starts a trim, it
+    /// goes down to `keep_events`.
     pub trim_above_events: usize,
 
     /// The number of newest events to keep, rounded up to whole chunks.
@@ -135,9 +136,8 @@ impl TrimPlan {
 
         let mut events = chunks.iter().map(|chunk| chunk.events).sum::<usize>();
         let mut bytes = chunks.iter().map(|chunk| chunk.estimated_bytes).sum::<usize>();
-        let too_many_events = events > options.trim_above_events;
 
-        if !too_many_events && bytes <= options.max_estimated_bytes {
+        if events <= options.trim_above_events && bytes <= options.max_estimated_bytes {
             return Err(RoomHistoryTrimOutcome::WithinLimits);
         }
 
@@ -156,7 +156,7 @@ impl TrimPlan {
         let mut first_kept = 0;
         while first_kept < last_unloadable {
             let oldest = &chunks[first_kept];
-            let drop_for_events = too_many_events && events - oldest.events >= options.keep_events;
+            let drop_for_events = events - oldest.events >= options.keep_events;
             if !drop_for_events && bytes <= options.max_estimated_bytes {
                 break;
             }

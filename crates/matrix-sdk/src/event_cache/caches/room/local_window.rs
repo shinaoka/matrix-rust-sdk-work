@@ -272,6 +272,12 @@ pub(in super::super) async fn stored_late_relations(
 /// Whether an event related to another one only changes how the latter is
 /// displayed.
 fn is_aggregated(event: &Event) -> bool {
+    aggregation_target(event).is_some()
+}
+
+/// The event that `event` only changes the display of, such as the message that
+/// an edit replaces.
+pub(in super::super) fn aggregation_target(event: &Event) -> Option<OwnedEventId> {
     #[derive(serde::Deserialize)]
     struct Content {
         #[serde(rename = "m.relates_to")]
@@ -280,6 +286,7 @@ fn is_aggregated(event: &Event) -> bool {
     #[derive(serde::Deserialize)]
     struct RelatesTo {
         rel_type: Option<RelationType>,
+        event_id: Option<OwnedEventId>,
     }
 
     let relation = event
@@ -287,9 +294,9 @@ fn is_aggregated(event: &Event) -> bool {
         .get_field::<Content>("content")
         .ok()
         .flatten()
-        .and_then(|content| content.relates_to?.rel_type);
+        .and_then(|content| content.relates_to)?;
 
-    match relation {
+    let is_aggregated = match relation.rel_type {
         Some(RelationType::Replacement | RelationType::Annotation) => true,
         // Any event can be a reference, even a message.
         Some(RelationType::Reference) => {
@@ -304,7 +311,9 @@ fn is_aggregated(event: &Event) -> bool {
             })
         }
         _ => false,
-    }
+    };
+
+    is_aggregated.then_some(relation.event_id).flatten()
 }
 
 /// Where a run starts, from the point of view of backwards pagination.

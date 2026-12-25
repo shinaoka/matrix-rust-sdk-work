@@ -221,6 +221,22 @@ async fn test_trim_keeps_what_is_needed() {
     assert_eq!(loaded(&cache).await, ids(3 * CHUNK..HISTORY));
 }
 
+/// One chunk less would be enough for the byte ceiling.
+#[async_test]
+async fn test_a_trim_for_the_size_also_goes_down_to_the_events_to_keep() {
+    let client = client(&ControlledMemoryStore::new()).await;
+    let cache = sync_history(&client).await;
+
+    let mut options = options(HISTORY - 1);
+    options.trim_above_events = HISTORY;
+    options.max_estimated_bytes = HISTORY - 1;
+    assert_eq!(
+        cache.trim_history(&options).await.unwrap(),
+        RoomHistoryTrimOutcome::Trimmed { events: 3 * CHUNK }
+    );
+    assert_eq!(loaded(&cache).await, ids(3 * CHUNK..HISTORY));
+}
+
 #[async_test]
 async fn test_trim_is_refused_while_the_history_is_used() {
     let client = client(&ControlledMemoryStore::new()).await;
@@ -353,4 +369,89 @@ async fn test_jump_near_the_live_end_goes_back_in_the_store() {
     let focused_ids =
         events.iter().map(|event| event.event_id().unwrap().to_owned()).collect::<Vec<_>>();
     assert_eq!(focused_ids, ids(0..HISTORY));
+}
+
+/// Every 50th event is a reply in the thread of the first one, but none is in
+/// the second chunk. The last event edits the first reply.
+async fn sync_thread(client: &Client) -> (RoomEventCache, Vec<OwnedEventId>) {
+    let f = EventFactory::new().room(room()).sender(user_id!("@peer:example.invalid"));
+    let root = event_id(0);
+    let is_reply = |n: usize| n > 0 && n % 50 == 0 && !(CHUNK..2 * CHUNK).contains(&n);
+    let mut events = (0..HISTORY - 1)
+        .map(|n| {
+            let event = f.text_msg(format!("synthetic {n}")).event_id(&event_id(n));
+            if is_reply(n) { event.in_thread(&root, &root).into_event() } else { event.into_event() }
+        })
+        .collect::<Vec<_>>();
+    events.push(
+        f.text_msg("* edited")
+            .edit(&event_id(50), RoomMessageEventContentWithoutRelation::text_plain("edited"))
+            .event_id(&event_id(HISTORY - 1))
+            .into_event(),
+    );
+    let mut updates = RoomUpdates::default();
+    updates.joined.insert(
+        room().to_owned(),
+        JoinedRoomUpdate {
+            timeline: Timeline { limited: false, prev_batch: None, events },
+            ..Default::default()
+        },
+    );
+    let event_cache = client.event_cache().unwrap();
+    event_cache.handle_room_updates(updates).await.unwrap();
+    let thread = (0..HISTORY - 1).filter(|n| *n == 0 || is_reply(*n)).map(event_id).collect();
+    (event_cache.room(room()).await.unwrap().0, thread)
+}
+
+#[async_test]
+async fn test_jump_to_a_trimmed_thread_reply_reads_the_store() {
+    let client = client(&ControlledMemoryStore::new()).await;
+    let (cache, thread) = sync_thread(&client).await;
+    cache.trim_history(&options(HISTORY - 1)).await.unwrap();
+    let focus = async |target: usize| {
+        let (focused, _handles) = client
+            .event_cache()
+            .unwrap()
+            .event_focused(
+                room(),
+                &event_id(target),
+                EventFocusThreadMode::Automatic { hide_threaded_events: true },
+                20,
+            )
+            .await
+            .unwrap();
+        focused
+    };
+    let events_of = async |focused: &crate::event_cache::EventFocusedCache| {
+        let events = focused.events().await.unwrap();
+        events.iter().map(|event| event.event_id().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+
+    // The root is in the same chunk: this is the start of the thread. The edit
+    // comes with the reply, and nothing else of the room does.
+    let focused = focus(50).await;
+    assert_eq!(focused.thread_root().await.unwrap(), Some(event_id(0)));
+    assert_eq!(
+        events_of(&focused).await,
+        [event_id(0), event_id(50), event_id(100), event_id(HISTORY - 1)]
+    );
+    assert!(focused.hit_timeline_start().await.unwrap());
+    while !focused.paginate_forwards(20).await.unwrap().hit_end_of_timeline {}
+    let mut all = events_of(&focused).await;
+    all.retain(|id| *id != event_id(HISTORY - 1));
+    assert_eq!(all, thread);
+
+    // Going back to the root passes a chunk without any reply in one page.
+    let focused = focus(450).await;
+    assert_eq!(
+        events_of(&focused).await,
+        [300, 350, 400, 450, 500, 550, 600].map(event_id)
+    );
+    assert!(!focused.hit_timeline_start().await.unwrap());
+    let page = focused.paginate_backwards(20).await.unwrap();
+    assert_eq!(page.events.len(), 4, "the root, two replies and an edit");
+    assert!(page.hit_end_of_timeline);
+    let mut all = events_of(&focused).await;
+    all.retain(|id| *id != event_id(HISTORY - 1));
+    assert_eq!(all, thread);
 }

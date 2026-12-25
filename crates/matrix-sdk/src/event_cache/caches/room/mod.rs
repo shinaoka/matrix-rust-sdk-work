@@ -46,7 +46,7 @@ use ruma::{
 use tokio::sync::{Notify, RwLock, mpsc};
 use tracing::{instrument, trace, warn};
 
-pub(super) use self::local_window::{StoredNeighbour, stored_late_relations, stored_neighbour};
+pub(super) use self::local_window::{aggregation_target, StoredNeighbour, stored_late_relations, stored_neighbour};
 use self::pagination::{RoomPagination, RoomTimelineGapDescriptor};
 pub use self::{
     history_trim::{RoomHistoryTrimOptions, RoomHistoryTrimOutcome, RoomHistoryTrimRefusal},
