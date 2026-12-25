@@ -554,14 +554,28 @@ async fn test_unread_counts_get_updated_after_decryption() -> TestResult {
     alice2.encryption().recovery().recover(RECOVERY_PASSPHRASE).await?;
     assert_eq!(alice2.encryption().recovery().state(), RecoveryState::Enabled);
 
-    assert_let!(
-        Ok(RoomEventCacheUpdate::UpdateTimelineEvents(diff_update)) = room_updates.recv().await
-    );
-
+    // Recovery can publish multiple timeline updates before both events have
+    // been decrypted. Wait for the expected state and keep every intervening
+    // diff.
     let mut events = events.into();
-    for diff in diff_update.diffs {
-        diff.apply(&mut events);
-    }
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let update = room_updates.recv().await.expect("room updates remain available");
+            if let RoomEventCacheUpdate::UpdateTimelineEvents(update) = update {
+                for diff in update.diffs {
+                    diff.apply(&mut events);
+                }
+                let resolved = |id: &EventId| {
+                    events.iter().any(|event| event.event_id() == Some(id) && !event.kind.is_utd())
+                };
+                if resolved(&original_event_id) && resolved(&edit_event_id) {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("both timeline events are decrypted after recovery");
 
     // Last two events in the room cache should now be decrypted!
     let timeline_tail = events.iter().rev().take(2).collect::<Vec<_>>();
