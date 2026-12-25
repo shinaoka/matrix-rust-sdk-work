@@ -64,17 +64,17 @@ async fn test_trimmed_events_come_back_with_their_edits_and_reactions() {
     // The first message is edited right away, and gets a reaction much later.
     let f = EventFactory::new().room(room_id).sender(User::Alice);
     let mut events = (0..EVENTS)
-        .map(|n| f.text_msg(format!("message {n}")).event_id(&event_id(n)).into_raw_sync())
+        .map(|n| f.text_msg(format!("message {n}")).event_id(event_id(n)).into_raw_sync())
         .collect::<Vec<_>>();
     events[1] = f
         .text_msg("* edited")
-        .edit(&event_id(0), RoomMessageEventContentWithoutRelation::text_plain("edited"))
-        .event_id(&event_id(1))
+        .edit(event_id(0), RoomMessageEventContentWithoutRelation::text_plain("edited"))
+        .event_id(event_id(1))
         .into_raw_sync();
     events[EVENTS - 1] = f
-        .reaction(&event_id(0), "👍")
+        .reaction(event_id(0), "👍")
         .sender(User::Bob)
-        .event_id(&event_id(EVENTS - 1))
+        .event_id(event_id(EVENTS - 1))
         .into_raw_sync();
     server.sync_room(&client, JoinedRoomBuilder::new(room_id).add_timeline_bulk(events)).await;
 

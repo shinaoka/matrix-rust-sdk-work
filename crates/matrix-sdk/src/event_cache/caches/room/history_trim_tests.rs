@@ -91,12 +91,12 @@ async fn client(store: &ControlledMemoryStore) -> Client {
 async fn sync_history(client: &Client) -> RoomEventCache {
     let f = EventFactory::new().room(room()).sender(user_id!("@peer:example.invalid"));
     let mut events = (0..HISTORY - 1)
-        .map(|n| f.text_msg(format!("synthetic {n}")).event_id(&event_id(n)).into_event())
+        .map(|n| f.text_msg(format!("synthetic {n}")).event_id(event_id(n)).into_event())
         .collect::<Vec<_>>();
     events.push(
         f.text_msg("* edited")
-            .edit(&event_id(0), RoomMessageEventContentWithoutRelation::text_plain("edited"))
-            .event_id(&event_id(HISTORY - 1))
+            .edit(event_id(0), RoomMessageEventContentWithoutRelation::text_plain("edited"))
+            .event_id(event_id(HISTORY - 1))
             .into_event(),
     );
 
@@ -255,7 +255,7 @@ async fn test_trim_is_refused_when_the_store_misses_events() {
     {
         let mut state = cache.inner.state.write().await.unwrap();
         state.room_linked_chunk_mut().push_events(
-            (0..HISTORY).map(|n| f.text_msg("synthetic").event_id(&event_id(n)).into_event()),
+            (0..HISTORY).map(|n| f.text_msg("synthetic").event_id(event_id(n)).into_event()),
         );
     }
 
