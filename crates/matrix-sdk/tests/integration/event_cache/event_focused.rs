@@ -243,10 +243,10 @@ async fn test_event_focused_falls_back_to_context_for_an_event_the_room_does_not
 }
 
 /// The run that holds the focused event starts after a chunk the cache has not
-/// loaded, so its older end has no token: the timeline asks `/context` rather
-/// than pretend the timeline starts there.
+/// loaded: the timeline finds the token of its older end in the store, and
+/// paginates from it without asking `/context`.
 #[async_test]
-async fn test_event_focused_falls_back_to_context_when_the_local_window_is_gapped() {
+async fn test_event_focused_reads_the_gap_before_the_local_window_from_the_store() {
     let room_id = room_id!("!local-seed-gapped:example.org");
     let f = EventFactory::new().room(room_id).sender(User::Alice);
 
@@ -303,26 +303,12 @@ async fn test_event_focused_falls_back_to_context_when_the_local_window_is_gappe
 
     // The event is loaded…
     assert!(room_event_cache.find_event(event_id!("$b1")).await.unwrap().is_some());
-    // …but the run it sits in cannot be paginated backwards from where it
-    // starts.
-    assert!(
-        room_event_cache.find_event_local_window(event_id!("$b1")).await.unwrap().is_none(),
-        "a run behind an unloaded chunk is not a usable start"
-    );
+    // …and the gap before its run is read from the store.
+    let window = room_event_cache.find_event_local_window(event_id!("$b1")).await.unwrap().unwrap();
+    assert_eq!(window.prev_token.as_deref(), Some("middle"));
+    assert_eq!(window.next_token, None);
 
-    server
-        .mock_room_event_context()
-        .room(room_id)
-        .ok(RoomContextResponseTemplate::new(
-            f.text_msg("b1").event_id(event_id!("$b1")).into_event(),
-        )
-        .events_before(vec![f.text_msg("a1").event_id(event_id!("$a1")).into_event()])
-        .start("context-start")
-        .end("context-end"))
-        .expect(1)
-        .mount()
-        .await;
-
+    // There is no `/context` mock: asking for it would fail.
     let (focused, _drop_handles) = event_cache
         .event_focused(
             room_id,
@@ -332,6 +318,17 @@ async fn test_event_focused_falls_back_to_context_when_the_local_window_is_gappe
         )
         .await
         .unwrap();
+
+    server
+        .mock_room_messages()
+        .match_from("middle")
+        .ok(RoomMessagesResponseTemplate::default()
+            .events(vec![f.text_msg("a1").event_id(event_id!("$a1"))]))
+        .expect(1)
+        .mount()
+        .await;
+    assert!(!focused.hit_timeline_start().await.unwrap());
+    assert!(focused.paginate_backwards(20).await.unwrap().hit_end_of_timeline);
 
     let event_ids: Vec<_> = focused
         .events()

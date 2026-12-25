@@ -25,16 +25,20 @@
 //! - Backward token: Gap at the front of the linked chunk.
 //! - Forward token: Gap at the back of the linked chunk.
 //!
+//! When the events around the focused event come from the store of the room, an
+//! end may continue in the store rather than on the server: its Gap has no
+//! token, and [`StoredEnd`] tells where to continue from.
+//!
 //! This allows pagination to resume at any point, and supports a future use
 //! case where we'd want to persist these caches on disk (e.g., for permalinks
 //! to work across sessions).
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use eyeball_im::VectorDiff;
 use matrix_sdk_base::{
     deserialized_responses::TimelineEvent,
-    event_cache::{Event, Gap},
+    event_cache::{Event, Gap, store::EventCacheStoreLockGuard},
     linked_chunk::OwnedLinkedChunkId,
 };
 use matrix_sdk_common::{linked_chunk::ChunkIdentifier, serde_helpers::extract_thread_root};
@@ -48,12 +52,13 @@ use super::{
     super::{
         EventCacheError, EventsOrigin, Result, RoomEventCacheLinkedChunkUpdate,
         states::{
-            CacheStateLock, ReloadPreprocessing, StateLock, selectors::EventFocusedStateSelector,
+            CacheStateLock, ReloadPreprocessing, StateLock, StateLockWriteGuard,
+            selectors::EventFocusedStateSelector,
         },
     },
     TimelineVectorDiffs,
     event_linked_chunk::EventLinkedChunk,
-    room::EventLocalWindow,
+    room::{EventLocalWindow, StoredEnd, StoredNeighbour, stored_late_relations, stored_neighbour},
 };
 use crate::{
     Room,
@@ -112,6 +117,12 @@ pub struct EventFocusedCacheState {
 
     /// The linked chunk for this event-focused cache.
     chunk: EventLinkedChunk,
+
+    /// Where older events are in the store, if the front gap has no token.
+    stored_prev: Option<StoredEnd>,
+
+    /// Where newer events are in the store, if the back gap has no token.
+    stored_next: Option<StoredEnd>,
 
     /// The `num_context_events` given to [`Self::start_from`].
     ///
@@ -209,11 +220,18 @@ impl EventFocusedCacheState {
         }
 
         let local_events = events.len();
-        let has_prev = window.prev_token.is_some();
-        let has_next = window.next_token.is_some();
+
+        // An end that continues in the store has a gap too, without a token.
+        let prev_token = window.prev_token.or(window.older_in_store.is_some().then(String::new));
+        let next_token = window.next_token.or(window.newer_in_store.is_some().then(String::new));
+        self.stored_prev = window.older_in_store;
+        self.stored_next = window.newer_in_store;
+
+        let has_prev = prev_token.is_some();
+        let has_next = next_token.is_some();
 
         self.pagination_mode = EventFocusedPaginationMode::Room { hide_thread_events };
-        self.add_initial_events_with_gaps(events.clone(), window.prev_token, window.next_token);
+        self.add_initial_events_with_gaps(events.clone(), prev_token, next_token);
         self.propagate_changes();
 
         stage.finish(true);
@@ -295,6 +313,8 @@ impl EventFocusedCacheState {
 
         // Get pagination tokens from the paginator.
         let tokens = paginator.tokens();
+        self.stored_prev = None;
+        self.stored_next = None;
 
         if let Some(root_id) = thread_root {
             trace!(thread_root = %root_id, "focused event is part of a thread, setting up thread pagination");
@@ -423,7 +443,11 @@ impl EventFocusedCacheState {
     /// events, replaces the gap with the events, and inserts a new gap if there
     /// are more events to fetch.
     #[instrument(skip(self), fields(room_id = %self.room.room_id()))]
-    async fn paginate_backwards(&mut self, num_events: u16) -> Result<PaginationResult> {
+    async fn paginate_backwards(
+        &mut self,
+        store: &EventCacheStoreLockGuard,
+        num_events: u16,
+    ) -> Result<PaginationResult> {
         let room = self.room.get().ok_or(EventCacheError::ClientDropped)?;
 
         // Find the gap at the front (backward pagination token).
@@ -434,22 +458,36 @@ impl EventFocusedCacheState {
             return Ok(PaginationResult { events: Vec::new(), hit_end_of_timeline: true });
         };
 
-        let token = gap.token;
-        trace!(?token, "paginating backwards with token from front gap");
-
-        // Fetch events based on pagination mode.
-        let (mut events, new_token) = match &self.pagination_mode {
-            EventFocusedPaginationMode::Room { .. } => {
-                Self::fetch_room_backwards(&room, num_events, &token).await?
-            }
-            EventFocusedPaginationMode::Thread { thread_root } => {
-                Self::fetch_thread_backwards(&room, num_events, &token, thread_root.clone()).await?
-            }
+        let page = match self.stored_prev.clone() {
+            Some(end) => self.read_stored_page(&room, store, &end, Direction::Backward).await?,
+            None => StoredPage::Token(gap.token),
         };
 
-        // Events are in the reverse order, per the API contracts defined in the
-        // two fetch methods.
-        events.reverse();
+        let (events, new_token, stored_prev) = match page {
+            StoredPage::Events { events, end } => (events, end.is_some().then(String::new), end),
+            StoredPage::End => (Vec::new(), None, None),
+            StoredPage::Token(token) => {
+                trace!(?token, "paginating backwards with token from front gap");
+
+                // Fetch events based on pagination mode.
+                let (mut events, new_token) = match &self.pagination_mode {
+                    EventFocusedPaginationMode::Room { .. } => {
+                        Self::fetch_room_backwards(&room, num_events, &token).await?
+                    }
+                    EventFocusedPaginationMode::Thread { thread_root } => {
+                        Self::fetch_thread_backwards(&room, num_events, &token, thread_root.clone())
+                            .await?
+                    }
+                };
+
+                // Events are in the reverse order, per the API contracts
+                // defined in the two fetch methods.
+                events.reverse();
+                (events, new_token, None)
+            }
+        };
+        self.stored_prev = stored_prev;
+        let events = self.without_known_events(events);
 
         let hit_end = new_token.is_none();
         let new_gap = new_token.map(|t| Gap { token: t });
@@ -472,6 +510,56 @@ impl EventFocusedCacheState {
         self.notify_subscribers(EventsOrigin::Pagination);
 
         Ok(PaginationResult { events, hit_end_of_timeline: hit_end })
+    }
+
+    /// Read from the store what follows `end`.
+    ///
+    /// When the store doesn't know anymore, this asks the server for a token to
+    /// continue from the same event.
+    async fn read_stored_page(
+        &self,
+        room: &Room,
+        store: &EventCacheStoreLockGuard,
+        end: &StoredEnd,
+        direction: Direction,
+    ) -> Result<StoredPage> {
+        Ok(match stored_neighbour(store, room.room_id(), end.chunk, direction).await? {
+            StoredNeighbour::Events { mut events, end } => {
+                let known = self
+                    .chunk
+                    .events()
+                    .map(|(_, event)| event)
+                    .chain(&events)
+                    .filter_map(|event| event.event_id().map(ToOwned::to_owned))
+                    .collect();
+                events.extend(stored_late_relations(store, room.room_id(), &events, known).await?);
+
+                StoredPage::Events { events, end }
+            }
+            StoredNeighbour::Gap(token) => StoredPage::Token(token),
+            StoredNeighbour::Boundary => StoredPage::End,
+            StoredNeighbour::Unknown => {
+                trace!("the stored events have moved, asking the server where to continue from");
+                let paginator = Paginator::new(room.clone());
+                paginator.start_from(&end.event_id, UInt::from(0u8)).await?;
+                let tokens = paginator.tokens();
+                let token = match direction {
+                    Direction::Backward => tokens.previous.into_token(),
+                    Direction::Forward => tokens.next.into_token(),
+                };
+
+                token.map_or(StoredPage::End, StoredPage::Token)
+            }
+        })
+    }
+
+    /// Remove the events that are already here: an edit or a reaction read
+    /// ahead with its target, that pagination has now reached.
+    fn without_known_events(&self, mut events: Vec<Event>) -> Vec<Event> {
+        let known =
+            self.chunk.events().filter_map(|(_, event)| event.event_id()).collect::<HashSet<_>>();
+        events.retain(|event| event.event_id().is_none_or(|event_id| !known.contains(event_id)));
+        events
     }
 
     /// Fetch events for backward room pagination (returns events and optional
@@ -536,7 +624,11 @@ impl EventFocusedCacheState {
     /// events, replaces the gap with the events, and inserts a new gap if there
     /// are more events to fetch.
     #[instrument(skip(self), fields(room_id = %self.room.room_id()))]
-    async fn paginate_forwards(&mut self, num_events: u16) -> Result<PaginationResult> {
+    async fn paginate_forwards(
+        &mut self,
+        store: &EventCacheStoreLockGuard,
+        num_events: u16,
+    ) -> Result<PaginationResult> {
         let room = self.room.get().ok_or(EventCacheError::ClientDropped)?;
 
         // Find the gap at the back (forward pagination token).
@@ -546,18 +638,32 @@ impl EventFocusedCacheState {
             return Ok(PaginationResult { events: Vec::new(), hit_end_of_timeline: true });
         };
 
-        let token = gap.token;
-        trace!(?token, "paginating forwards with token from back gap");
+        let page = match self.stored_next.clone() {
+            Some(end) => self.read_stored_page(&room, store, &end, Direction::Forward).await?,
+            None => StoredPage::Token(gap.token),
+        };
 
-        // Fetch events based on pagination mode.
-        let (events, new_token) = match &self.pagination_mode {
-            EventFocusedPaginationMode::Room { .. } => {
-                Self::fetch_room_forwards(&room, num_events, &token).await?
-            }
-            EventFocusedPaginationMode::Thread { thread_root } => {
-                Self::fetch_thread_forwards(&room, num_events, &token, thread_root.clone()).await?
+        let (events, new_token, stored_next) = match page {
+            StoredPage::Events { events, end } => (events, end.is_some().then(String::new), end),
+            StoredPage::End => (Vec::new(), None, None),
+            StoredPage::Token(token) => {
+                trace!(?token, "paginating forwards with token from back gap");
+
+                // Fetch events based on pagination mode.
+                let (events, new_token) = match &self.pagination_mode {
+                    EventFocusedPaginationMode::Room { .. } => {
+                        Self::fetch_room_forwards(&room, num_events, &token).await?
+                    }
+                    EventFocusedPaginationMode::Thread { thread_root } => {
+                        Self::fetch_thread_forwards(&room, num_events, &token, thread_root.clone())
+                            .await?
+                    }
+                };
+                (events, new_token, None)
             }
         };
+        self.stored_next = stored_next;
+        let events = self.without_known_events(events);
 
         let hit_end = new_token.is_none();
         let new_gap = new_token.map(|t| Gap { token: t });
@@ -624,6 +730,18 @@ impl EventFocusedCacheState {
     }
 }
 
+/// The result of [`EventFocusedCacheState::read_stored_page`].
+enum StoredPage {
+    /// Events of the store, and where to continue from after them.
+    Events { events: Vec<Event>, end: Option<StoredEnd> },
+
+    /// The next events are on the server.
+    Token(String),
+
+    /// There is nothing more.
+    End,
+}
+
 /// A cache for an event-focused timeline.
 ///
 /// This represents a timeline centred around a specific event (e.g., from a
@@ -671,6 +789,8 @@ impl EventFocusedCache {
                             hide_thread_events: false,
                         },
                         chunk: EventLinkedChunk::new(),
+                        stored_prev: None,
+                        stored_next: None,
                         initial_num_context_events: 0, // dummy value
                         thread_mode: EventFocusThreadMode::Automatic {
                             hide_threaded_events: false,
@@ -728,13 +848,17 @@ impl EventFocusedCache {
     /// Paginate backwards in this event-focused timeline, be it room or thread
     /// pagination depending on the mode.
     pub async fn paginate_backwards(&self, num_events: u16) -> Result<PaginationResult> {
-        self.inner.write().await?.paginate_backwards(num_events).await
+        let mut guard = self.inner.write().await?;
+        let StateLockWriteGuard { state, store, .. } = &mut guard;
+        state.paginate_backwards(store, num_events).await
     }
 
     /// Paginate forwards in this event-focused timeline, be it room or thread
     /// pagination depending on the mode.
     pub async fn paginate_forwards(&self, num_events: u16) -> Result<PaginationResult> {
-        self.inner.write().await?.paginate_forwards(num_events).await
+        let mut guard = self.inner.write().await?;
+        let StateLockWriteGuard { state, store, .. } = &mut guard;
+        state.paginate_forwards(store, num_events).await
     }
 
     /// Get the thread root event ID if this linked chunk is in thread mode.
@@ -821,6 +945,8 @@ mod tests {
             focused_event_id: focused_event_id.to_owned(),
             pagination_mode: EventFocusedPaginationMode::Room { hide_thread_events: false },
             chunk: EventLinkedChunk::new(),
+            stored_prev: None,
+            stored_next: None,
             initial_num_context_events: 0,
             thread_mode,
             update_sender: tokio::sync::broadcast::Sender::new(4),
@@ -858,6 +984,8 @@ mod tests {
             target_index,
             prev_token: prev_token.map(ToOwned::to_owned),
             next_token: next_token.map(ToOwned::to_owned),
+            older_in_store: None,
+            newer_in_store: None,
         }
     }
 

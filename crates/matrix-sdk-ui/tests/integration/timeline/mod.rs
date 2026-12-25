@@ -51,6 +51,7 @@ mod decryption;
 mod echo;
 mod edit;
 mod focus_event;
+mod history_trim;
 mod location;
 mod media;
 mod pagination;

@@ -91,7 +91,7 @@ pub(in crate::timeline) async fn pinned_events_task(
         let origin = match update.origin {
             EventsOrigin::Sync => RemoteEventOrigin::Sync,
             EventsOrigin::Pagination => RemoteEventOrigin::Pagination,
-            EventsOrigin::Cache => RemoteEventOrigin::Cache,
+            EventsOrigin::Cache | EventsOrigin::Evicted => RemoteEventOrigin::Cache,
             EventsOrigin::GapRepair { actor_generation, repair_generation, projection_batch } => {
                 RemoteEventOrigin::GapRepair {
                     actor_generation,
@@ -155,7 +155,7 @@ pub(in crate::timeline) async fn event_focused_task(
         let origin = match update.origin {
             EventsOrigin::Sync => RemoteEventOrigin::Sync,
             EventsOrigin::Pagination => RemoteEventOrigin::Pagination,
-            EventsOrigin::Cache => RemoteEventOrigin::Cache,
+            EventsOrigin::Cache | EventsOrigin::Evicted => RemoteEventOrigin::Cache,
             EventsOrigin::GapRepair { actor_generation, repair_generation, projection_batch } => {
                 RemoteEventOrigin::GapRepair {
                     actor_generation,
@@ -213,7 +213,7 @@ pub(in crate::timeline) async fn thread_updates_task(
                 let origin = match origin {
                     EventsOrigin::Sync => RemoteEventOrigin::Sync,
                     EventsOrigin::Pagination => RemoteEventOrigin::Pagination,
-                    EventsOrigin::Cache => RemoteEventOrigin::Cache,
+                    EventsOrigin::Cache | EventsOrigin::Evicted => RemoteEventOrigin::Cache,
                     EventsOrigin::GapRepair {
                         actor_generation,
                         repair_generation,
@@ -310,10 +310,11 @@ pub(in crate::timeline) async fn room_event_cache_updates_task(
 
             RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, origin }) => {
                 trace!("Received new timeline events diffs");
+                let is_eviction = matches!(origin, EventsOrigin::Evicted);
                 let origin = match origin {
                     EventsOrigin::Sync => RemoteEventOrigin::Sync,
                     EventsOrigin::Pagination => RemoteEventOrigin::Pagination,
-                    EventsOrigin::Cache => RemoteEventOrigin::Cache,
+                    EventsOrigin::Cache | EventsOrigin::Evicted => RemoteEventOrigin::Cache,
                     EventsOrigin::GapRepair {
                         actor_generation,
                         repair_generation,
@@ -343,6 +344,11 @@ pub(in crate::timeline) async fn room_event_cache_updates_task(
                 let has_diffs = !diffs.is_empty();
 
                 if matches!(timeline_focus, TimelineFocus::Live { .. }) {
+                    if is_eviction {
+                        // The oldest event that remains isn't the first one of
+                        // the room.
+                        timeline_controller.remove_timeline_start().await;
+                    }
                     timeline_controller.handle_remote_events_with_diffs(diffs, origin).await;
                 } else if matches!(timeline_focus, TimelineFocus::Event { .. }) {
                     // Only handle the remote aggregation for an event-focused
@@ -356,7 +362,8 @@ pub(in crate::timeline) async fn room_event_cache_updates_task(
                     timeline_controller.complete_gap_repair_projection(projection).await;
                 }
 
-                if has_diffs && matches!(origin, RemoteEventOrigin::Cache) {
+                // Unloading events doesn't bring anything new to decrypt.
+                if has_diffs && !is_eviction && matches!(origin, RemoteEventOrigin::Cache) {
                     timeline_controller.retry_event_decryption(None).await;
                 }
             }

@@ -57,7 +57,7 @@ use super::super::super::redecryptor::MaybeResolvedEvent;
 use super::{
     super::{
         super::{
-            EventCacheError,
+            EventCacheError, EventsOrigin,
             back_pagination_queue::BackPaginationQueue,
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
             persistence::{
@@ -66,7 +66,7 @@ use super::{
             },
             states::{ReloadPreprocessing, StateLockReadGuard, StateLockWriteGuard},
         },
-        EventLocation,
+        EventLocation, TimelineVectorDiffs,
         event_linked_chunk::EventLinkedChunk,
         pagination::SharedPaginationStatus,
         read_receipts::{
@@ -75,7 +75,10 @@ use super::{
         },
         subscriber::SubscribersHandle,
     },
-    RFindMapOutcome, RoomEventCacheUpdateSender,
+    RFindMapOutcome, RoomEventCacheUpdate, RoomEventCacheUpdateSender,
+    history_trim::{
+        RoomHistoryTrimOptions, RoomHistoryTrimOutcome, RoomHistoryTrimRefusal, TrimPlan,
+    },
     local_window::{self, EventLocalWindow},
     sort_positions_descending,
 };
@@ -529,8 +532,15 @@ impl<'a> StateLockReadGuard<'a, RoomEventCacheState> {
     /// See documentation of [`RoomEventCache::find_event_local_window`].
     ///
     /// [`RoomEventCache::find_event_local_window`]: super::RoomEventCache::find_event_local_window
-    pub fn local_window_around(&self, event_id: &EventId) -> Option<EventLocalWindow> {
-        local_window::window_around(&self.state.room_linked_chunk, event_id)
+    pub async fn local_window_around(
+        &self,
+        event_id: &EventId,
+    ) -> Result<Option<EventLocalWindow>, EventCacheError> {
+        if let Some(window) = local_window::window_around(&self.state.room_linked_chunk, event_id) {
+            return Ok(Some(window));
+        }
+
+        local_window::stored_window_around(&self.store, &self.state.room_id, event_id).await
     }
 
     /// Return the monotonic persisted gap-topology generation.
@@ -845,6 +855,62 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         self.state.history_unloaded = true;
         self.state.unread_counts_partial = true;
         Ok(true)
+    }
+
+    /// Unload the oldest chunks of a room that is above its memory limits, and
+    /// publish the matching diffs to its subscribers (Koushi #2713).
+    ///
+    /// The store is never modified, except to flush what is already queued. The
+    /// chunks only leave memory once the store is known to hold them.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub(super) async fn trim_history(
+        &mut self,
+        options: &RoomHistoryTrimOptions,
+    ) -> Result<RoomHistoryTrimOutcome, EventCacheError> {
+        let plan = match TrimPlan::new(&self.state.room_linked_chunk, options) {
+            Ok(plan) => plan,
+            Err(outcome) => return Ok(outcome),
+        };
+        if self.state.history_pins > 0 {
+            return Ok(RoomHistoryTrimOutcome::Refused(RoomHistoryTrimRefusal::Pinned));
+        }
+        if matches!(self.state.pagination_status.get(), SharedPaginationStatus::Paginating { .. }) {
+            return Ok(RoomHistoryTrimOutcome::Refused(RoomHistoryTrimRefusal::Paginating));
+        }
+
+        self.propagate_changes().await?;
+        let metadata =
+            self.store.load_all_chunks_metadata(LinkedChunkId::Room(&self.state.room_id)).await?;
+        if !plan.is_stored(&metadata) {
+            return Ok(RoomHistoryTrimOutcome::Refused(RoomHistoryTrimRefusal::NotStored));
+        }
+
+        // Changes that weren't published yet are not evictions.
+        self.publish_diffs(EventsOrigin::Cache);
+        self.state.room_linked_chunk.unload_chunks_before(plan.new_first_chunk)?;
+
+        // The start of the room, if it was loaded, isn't anymore, and neither
+        // are some of the events the unread counts may cover.
+        self.state
+            .pagination_status
+            .set(SharedPaginationStatus::Idle { hit_timeline_start: false });
+        self.state.unread_counts_partial = true;
+
+        // The lock is still held: the diffs can't be reordered.
+        self.publish_diffs(EventsOrigin::Evicted);
+
+        Ok(RoomHistoryTrimOutcome::Trimmed { events: plan.unloaded_events() })
+    }
+
+    fn publish_diffs(&mut self, origin: EventsOrigin) {
+        let diffs = self.state.room_linked_chunk.updates_as_vector_diffs();
+        if !diffs.is_empty() {
+            self.state.update_sender.send(
+                RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, origin }),
+                None,
+            );
+        }
     }
 
     /// Reload the last persisted chunk if the in-memory history was unloaded

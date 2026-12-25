@@ -94,6 +94,9 @@ pub use self::{
             RoomEventCache,
             RoomEventCacheGenericUpdate,
             RoomEventCacheUpdate,
+            RoomHistoryTrimOptions,
+            RoomHistoryTrimOutcome,
+            RoomHistoryTrimRefusal,
             RoomTimelineSyncObservation,
             // Matrix desktop fork patch surface: persisted gap inspection/repair
             // and live-tail refresh are not part of upstream matrix-sdk.
@@ -1085,6 +1088,13 @@ pub enum EventsOrigin {
 
     /// The cause of the change is purely internal to the cache.
     Cache,
+
+    /// The oldest events have been unloaded from memory, and nothing else
+    /// happened to them: they are still in the store, and still part of the
+    /// room. See [`RoomEventCache::trim_history`].
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    Evicted,
 
     /// Events were published by one actor-owned targeted gap repair.
     GapRepair {
