@@ -380,7 +380,11 @@ async fn sync_thread(client: &Client) -> (RoomEventCache, Vec<OwnedEventId>) {
     let mut events = (0..HISTORY - 1)
         .map(|n| {
             let event = f.text_msg(format!("synthetic {n}")).event_id(event_id(n));
-            if is_reply(n) { event.in_thread(&root, &root).into_event() } else { event.into_event() }
+            if is_reply(n) {
+                event.in_thread(&root, &root).into_event()
+            } else {
+                event.into_event()
+            }
         })
         .collect::<Vec<_>>();
     events.push(
@@ -443,10 +447,7 @@ async fn test_jump_to_a_trimmed_thread_reply_reads_the_store() {
 
     // Going back to the root passes a chunk without any reply in one page.
     let focused = focus(450).await;
-    assert_eq!(
-        events_of(&focused).await,
-        [300, 350, 400, 450, 500, 550, 600].map(event_id)
-    );
+    assert_eq!(events_of(&focused).await, [300, 350, 400, 450, 500, 550, 600].map(event_id));
     assert!(!focused.hit_timeline_start().await.unwrap());
     let page = focused.paginate_backwards(20).await.unwrap();
     assert_eq!(page.events.len(), 4, "the root, two replies and an edit");
