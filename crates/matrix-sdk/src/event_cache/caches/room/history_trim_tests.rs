@@ -376,17 +376,17 @@ async fn test_jump_near_the_live_end_goes_back_in_the_store() {
 async fn sync_thread(client: &Client) -> (RoomEventCache, Vec<OwnedEventId>) {
     let f = EventFactory::new().room(room()).sender(user_id!("@peer:example.invalid"));
     let root = event_id(0);
-    let is_reply = |n: usize| n > 0 && n % 50 == 0 && !(CHUNK..2 * CHUNK).contains(&n);
+    let is_reply = |n: usize| n > 0 && n.is_multiple_of(50) && !(CHUNK..2 * CHUNK).contains(&n);
     let mut events = (0..HISTORY - 1)
         .map(|n| {
-            let event = f.text_msg(format!("synthetic {n}")).event_id(&event_id(n));
+            let event = f.text_msg(format!("synthetic {n}")).event_id(event_id(n));
             if is_reply(n) { event.in_thread(&root, &root).into_event() } else { event.into_event() }
         })
         .collect::<Vec<_>>();
     events.push(
         f.text_msg("* edited")
-            .edit(&event_id(50), RoomMessageEventContentWithoutRelation::text_plain("edited"))
-            .event_id(&event_id(HISTORY - 1))
+            .edit(event_id(50), RoomMessageEventContentWithoutRelation::text_plain("edited"))
+            .event_id(event_id(HISTORY - 1))
             .into_event(),
     );
     let mut updates = RoomUpdates::default();
