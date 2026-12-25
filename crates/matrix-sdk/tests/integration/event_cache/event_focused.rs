@@ -342,10 +342,10 @@ async fn test_event_focused_reads_the_gap_before_the_local_window_from_the_store
     server.verify_and_reset().await;
 }
 
-/// A threaded focused event, and any forced-thread timeline, still needs
-/// `/context`: the room's window is the room's timeline, not the thread's.
+/// A thread reply that is stored locally opens with its thread, without a
+/// request (Koushi #2713). A forced-thread timeline still needs `/context`.
 #[async_test]
-async fn test_event_focused_keeps_context_for_a_threaded_target() {
+async fn test_event_focused_opens_a_local_thread_reply_without_context() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
@@ -374,8 +374,23 @@ async fn test_event_focused_keeps_context_for_a_threaded_target() {
         "precondition: the threaded event has a local window"
     );
 
-    // …but the timeline it needs is the thread's, which only `/context` can
-    // locate. Both thread modes ask for it.
+    // …which names its thread. Any request would fail here.
+    let (focused, _drop_handles) = event_cache
+        .event_focused(
+            room_id,
+            reply,
+            EventFocusThreadMode::Automatic { hide_threaded_events: false },
+            5,
+        )
+        .await
+        .unwrap();
+    assert_eq!(focused.thread_root().await.unwrap().as_deref(), Some(thread_root));
+    let events = focused.events().await.unwrap();
+    let event_ids = events.iter().map(|event| event.event_id().unwrap()).collect::<Vec<_>>();
+    assert_eq!(event_ids, [thread_root, reply]);
+    assert!(focused.hit_timeline_start().await.unwrap());
+
+    // Only the forced mode asks the server.
     server
         .mock_room_event_context()
         .room(room_id)
@@ -385,19 +400,10 @@ async fn test_event_focused_keeps_context_for_a_threaded_target() {
         .events_before(vec![f.text_msg("root").event_id(thread_root).into_event()])
         .start("context-start")
         .end("context-end"))
-        .expect(2)
+        .expect(1)
         .mount()
         .await;
 
-    let _ = event_cache
-        .event_focused(
-            room_id,
-            reply,
-            EventFocusThreadMode::Automatic { hide_threaded_events: false },
-            5,
-        )
-        .await
-        .unwrap();
     let _ = event_cache
         .event_focused(room_id, reply, EventFocusThreadMode::ForceThread, 5)
         .await
