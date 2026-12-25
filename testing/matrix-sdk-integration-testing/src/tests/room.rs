@@ -554,14 +554,28 @@ async fn test_unread_counts_get_updated_after_decryption() -> TestResult {
     alice2.encryption().recovery().recover(RECOVERY_PASSPHRASE).await?;
     assert_eq!(alice2.encryption().recovery().state(), RecoveryState::Enabled);
 
-    assert_let!(
-        Ok(RoomEventCacheUpdate::UpdateTimelineEvents(diff_update)) = room_updates.recv().await
-    );
-
+    // Recovery can publish multiple timeline updates before both events have
+    // been decrypted. Wait for the expected state and keep every intervening
+    // diff.
     let mut events = events.into();
-    for diff in diff_update.diffs {
-        diff.apply(&mut events);
-    }
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let update = room_updates.recv().await.expect("room updates remain available");
+            if let RoomEventCacheUpdate::UpdateTimelineEvents(update) = update {
+                for diff in update.diffs {
+                    diff.apply(&mut events);
+                }
+                let resolved = |id: &EventId| {
+                    events.iter().any(|event| event.event_id() == Some(id) && !event.kind.is_utd())
+                };
+                if resolved(&original_event_id) && resolved(&edit_event_id) {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("both timeline events are decrypted after recovery");
 
     // Last two events in the room cache should now be decrypted!
     let timeline_tail = events.iter().rev().take(2).collect::<Vec<_>>();
@@ -595,7 +609,14 @@ async fn test_latest_event_few_rooms() -> Result<()> {
     // - Create another client for that same user, and sync.
     // - Check that each room has their own latest event.
 
-    let bob = TestClientBuilder::new("bob").use_sqlite().build().await?;
+    // Sliding Sync can put the reaction and its original on opposite sides
+    // of a gap. Enable the backfill used by the latest-event subscriber so
+    // the test also works when the server delivers that shape.
+    let bob = TestClientBuilder::new("bob")
+        .use_sqlite()
+        .enable_automatic_back_pagination()
+        .build()
+        .await?;
 
     // Spawn sync for bob.
     let bob_sync_service = SyncService::builder(bob.clone()).build().await?;
@@ -696,6 +717,7 @@ async fn test_latest_event_few_rooms() -> Result<()> {
     let bob_user_id = bob.user_id().unwrap().to_owned();
     let bob2 = TestClientBuilder::with_exact_username(bob_user_id.localpart().to_owned())
         .use_sqlite()
+        .enable_automatic_back_pagination()
         .build()
         .await?;
 

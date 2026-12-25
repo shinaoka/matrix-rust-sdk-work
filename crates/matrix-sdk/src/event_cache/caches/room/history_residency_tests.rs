@@ -48,7 +48,7 @@ async fn client_on_store(event_cache_store: Arc<MemoryStore>) -> Client {
         .on_builder(move |builder| {
             builder.store_config(
                 StoreConfig::new(CrossProcessLockConfig::multi_process("history-residency"))
-                    .event_cache_store(event_cache_store.clone()),
+                    .event_cache_store(event_cache_store),
             )
         })
         .build()
@@ -71,9 +71,7 @@ async fn sync_rooms(client: &Client, rooms: &[usize], first: usize, count: usize
         let room_id = room(index);
         let f = EventFactory::new().room(&room_id).sender(user_id!("@peer:example.invalid"));
         let events = (first..first + count)
-            .map(|n| {
-                f.text_msg(format!("synthetic {n}")).event_id(&event_id(index, n)).into_event()
-            })
+            .map(|n| f.text_msg(format!("synthetic {n}")).event_id(event_id(index, n)).into_event())
             .collect();
         updates.joined.insert(
             room_id,
@@ -220,7 +218,7 @@ async fn test_last_subscriber_drop_preserves_pinned_pagination_position() {
     let f = EventFactory::new().room(&room_id).sender(user_id!("@peer:example.invalid"));
     for (from, index, end) in [("prev-0", 1, Some("page-2")), ("page-2", 0, None)] {
         let mut response = RoomMessagesResponseTemplate::default()
-            .events(vec![f.text_msg("older").event_id(&event_id(0, index))]);
+            .events(vec![f.text_msg("older").event_id(event_id(0, index))]);
         response.end = end.map(str::to_owned);
         server.mock_room_messages().match_from(from).ok(response).mock_once().mount().await;
     }
@@ -306,7 +304,7 @@ async fn test_redaction_synced_to_an_unloaded_room_is_persisted() {
     let f = EventFactory::new().room(&room_id).sender(user_id!("@peer:example.invalid"));
     let redaction = f
         .redaction(event_id(0, 1))
-        .event_id(&OwnedEventId::try_from("$redaction:example.invalid").unwrap())
+        .event_id(OwnedEventId::try_from("$redaction:example.invalid").unwrap())
         .into_event();
     let mut updates = RoomUpdates::default();
     updates.joined.insert(
@@ -344,7 +342,7 @@ async fn sync_one(
     let room_id = room(index);
     let f = EventFactory::new().room(&room_id).sender(sender);
     let events = (first..first + count)
-        .map(|n| f.text_msg(format!("synthetic {n}")).event_id(&event_id(index, n)).into_event())
+        .map(|n| f.text_msg(format!("synthetic {n}")).event_id(event_id(index, n)).into_event())
         .collect();
     let mut updates = RoomUpdates::default();
     updates.joined.insert(

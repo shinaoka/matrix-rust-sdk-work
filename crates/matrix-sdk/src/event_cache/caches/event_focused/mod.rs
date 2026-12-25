@@ -58,7 +58,10 @@ use super::{
     },
     TimelineVectorDiffs,
     event_linked_chunk::EventLinkedChunk,
-    room::{aggregation_target, EventLocalWindow, StoredEnd, StoredNeighbour, stored_late_relations, stored_neighbour},
+    room::{
+        EventLocalWindow, StoredEnd, StoredNeighbour, aggregation_target, stored_late_relations,
+        stored_neighbour,
+    },
 };
 use crate::{
     Room,
@@ -539,8 +542,7 @@ impl EventFocusedCacheState {
         };
         let mut end = end.clone();
         let neighbour = loop {
-            let neighbour =
-                stored_neighbour(store, room.room_id(), end.chunk, direction).await?;
+            let neighbour = stored_neighbour(store, room.room_id(), end.chunk, direction).await?;
             let EventFocusedPaginationMode::Thread { thread_root } = &self.pagination_mode else {
                 break neighbour;
             };

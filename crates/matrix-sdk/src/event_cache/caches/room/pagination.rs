@@ -689,10 +689,15 @@ impl RoomPagination {
         let _operation_guard = self.0.cache.pagination_operation_lock.write().await;
         let mut last_projection_batch = None;
 
+        // Revalidate against fresh links and boundary events at every step.
+        // Only the reveal loop below needs complete chunks, under its budget.
         let (prev_token, cached_chunks_loaded) = {
             let mut state = self.0.cache.state.write().await?;
-            let persisted =
-                state.store.load_all_chunks(LinkedChunkId::Room(&state.state.room_id)).await?;
+            let persisted = state
+                .store
+                .load_chunk_topology(LinkedChunkId::Room(&state.state.room_id))
+                .await?
+                .chunks;
             let persisted = order_persisted_chunks(persisted)?;
             let current = inspect_ordered_chunks(
                 &state.state.room_id,
@@ -814,8 +819,11 @@ impl RoomPagination {
             .await;
 
         let mut state = self.0.cache.state.write().await?;
-        let persisted =
-            state.store.load_all_chunks(LinkedChunkId::Room(&state.state.room_id)).await?;
+        let persisted = state
+            .store
+            .load_chunk_topology(LinkedChunkId::Room(&state.state.room_id))
+            .await?
+            .chunks;
         let current = inspect_ordered_chunks(
             &state.state.room_id,
             state.gap_snapshot_id(),
@@ -886,8 +894,11 @@ impl RoomPagination {
         state.propagate_changes().await?;
         state.post_process_upserted_events(topo_ordered_events.iter(), None).await?;
         let timeline_event_diffs = state.room_linked_chunk_mut().updates_as_vector_diffs();
-        let persisted_after =
-            state.store.load_all_chunks(LinkedChunkId::Room(&state.state.room_id)).await?;
+        let persisted_after = state
+            .store
+            .load_chunk_topology(LinkedChunkId::Room(&state.state.room_id))
+            .await?
+            .chunks;
         let after = inspect_ordered_chunks(
             &state.state.room_id,
             state.gap_snapshot_id(),

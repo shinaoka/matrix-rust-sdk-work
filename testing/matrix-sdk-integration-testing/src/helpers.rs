@@ -46,6 +46,7 @@ pub struct TestClientBuilder {
     room_key_recipient_strategy: CollectStrategy,
     encryption_settings: EncryptionSettings,
     enable_share_history_on_invite: bool,
+    enable_automatic_back_pagination: bool,
     threading_support: ThreadingSupport,
     http_proxy: Option<String>,
     cross_process_lock_config: CrossProcessLockConfig,
@@ -68,6 +69,7 @@ impl TestClientBuilder {
             encryption_settings: Default::default(),
             room_key_recipient_strategy: Default::default(),
             enable_share_history_on_invite: false,
+            enable_automatic_back_pagination: false,
             threading_support: ThreadingSupport::Disabled,
             x509_signer: None,
             x509_verifier: None,
@@ -97,6 +99,11 @@ impl TestClientBuilder {
 
     pub fn enable_share_history_on_invite(mut self, enable_share_history_on_invite: bool) -> Self {
         self.enable_share_history_on_invite = enable_share_history_on_invite;
+        self
+    }
+
+    pub fn enable_automatic_back_pagination(mut self) -> Self {
+        self.enable_automatic_back_pagination = true;
         self
     }
 
@@ -150,6 +157,7 @@ impl TestClientBuilder {
             .with_encryption_settings(self.encryption_settings)
             .with_room_key_recipient_strategy(self.room_key_recipient_strategy.clone())
             .with_enable_share_history_on_invite(self.enable_share_history_on_invite)
+            .with_enable_automatic_back_pagination(self.enable_automatic_back_pagination)
             .with_threading_support(self.threading_support)
             .with_x509_signer(self.x509_signer.clone())
             .with_x509_verifier(self.x509_verifier.clone())

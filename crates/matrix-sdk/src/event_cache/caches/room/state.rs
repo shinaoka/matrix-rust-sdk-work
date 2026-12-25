@@ -1376,12 +1376,12 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         let timeline_event_diffs = self.room_linked_chunk.updates_as_vector_diffs();
 
         let inserted_gap = if has_new_gap {
-            match self.store.load_all_chunks(LinkedChunkId::Room(&self.state.room_id)).await {
-                Ok(chunks) => super::pagination::inspect_ordered_chunks(
+            match self.store.load_chunk_topology(LinkedChunkId::Room(&self.state.room_id)).await {
+                Ok(topology) => super::pagination::inspect_ordered_chunks(
                     &self.state.room_id,
                     self.state.gap_snapshot_id,
                     self.state.gap_topology_generation,
-                    &super::pagination::order_persisted_chunks(chunks)?,
+                    &super::pagination::order_persisted_chunks(topology.chunks)?,
                 )
                 .gaps
                 .last()
