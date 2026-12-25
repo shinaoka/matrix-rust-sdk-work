@@ -22,7 +22,7 @@ use matrix_sdk_base::{
     event_cache::{Event, Gap, store::EventCacheStoreLockGuard},
     executor::spawn,
     linked_chunk::{
-        ChunkIdentifier, ChunkIdentifierGenerator, ChunkMetadata, LinkedChunkId,
+        ChunkContent, ChunkIdentifier, ChunkIdentifierGenerator, ChunkMetadata, LinkedChunkId,
         OwnedLinkedChunkId, RawChunk, Update,
     },
 };
@@ -218,9 +218,15 @@ pub(super) async fn load_last_chunk_and_metadata(
     last.next = Some(new);
     chunks.push(ChunkMetadata { num_items: 0, previous, identifier: new, next: None });
 
-    let (last_chunk, generator) = store_guard.load_last_chunk(linked_chunk_id).await?;
+    let last_chunk = RawChunk {
+        content: ChunkContent::Items(Vec::new()),
+        previous,
+        identifier: new,
+        next: None,
+    };
+    let generator = ChunkIdentifierGenerator::new_from_previous_chunk_identifier(new);
 
-    Ok((last_chunk, generator, metadata))
+    Ok((Some(last_chunk), generator, metadata))
 }
 
 /// Propagate linked chunk updates to the store and to the linked chunk update

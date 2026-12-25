@@ -2151,8 +2151,8 @@ mod timed_tests {
         let events = room_event_cache.events().await.unwrap();
         assert_eq!(events.len(), 1);
 
-        // Shrink while loading the last chunk fails: the chunks' metadata are
-        // loaded, but the storage is then cleared.
+        // Shrink while loading the last chunk fails: a new empty chunk is
+        // stored after the existing ones, which are kept.
         event_cache_store.fail_next_last_chunk_load();
         room_event_cache
             .inner
@@ -2161,13 +2161,13 @@ mod timed_tests {
             .await
             .expect("shrinking should succeed");
 
-        // Reading the events lazily creates a new first chunk.
+        // Only the new chunk is in memory.
         assert!(room_event_cache.events().await.unwrap().is_empty());
 
         event_cache_store.stop_failing_next_last_chunk_load();
 
-        // Shrinking again must not panic: the order tracker must not have kept
-        // the metadata of the chunks that have been cleared.
+        // Shrinking again must not panic: the order tracker must know about the
+        // new chunk.
         room_event_cache
             .inner
             .state
@@ -2176,6 +2176,14 @@ mod timed_tests {
             .expect("shrinking should succeed");
 
         assert!(room_event_cache.events().await.unwrap().is_empty());
+
+        // The events are still in the store, and back-pagination finds them.
+        for (event_id, reached_start) in [(event_id!("$2"), false), (event_id!("$1"), true)] {
+            let outcome = room_event_cache.pagination().run_backwards_once(20).await.unwrap();
+            assert_eq!(outcome.events.len(), 1);
+            assert_eq!(outcome.events[0].event_id(), Some(event_id));
+            assert_eq!(outcome.reached_start, reached_start);
+        }
     }
 
     #[async_test]
