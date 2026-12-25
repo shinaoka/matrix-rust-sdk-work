@@ -1002,13 +1002,8 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
             Err(err) => {
                 error!("error when loading the previous chunk of a linked chunk: {err}");
 
-                // Clear storage for this room.
-                state
-                    .store
-                    .handle_linked_chunk_updates(linked_chunk_id, vec![Update::Clear])
-                    .await?;
-
-                // Return the error.
+                // Return the error, and keep the stored chunks: the caller can
+                // retry.
                 return Err(err.into());
             }
         };

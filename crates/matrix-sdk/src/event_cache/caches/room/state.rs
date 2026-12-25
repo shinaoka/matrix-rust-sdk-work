@@ -59,7 +59,7 @@ use super::{
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
             persistence::{
                 find_event, find_event_relations, find_event_with_relations,
-                load_linked_chunk_metadata, send_updates_to_store,
+                load_last_chunk_and_metadata, send_updates_to_store,
             },
             states::{ReloadPreprocessing, StateLockReadGuard, StateLockWriteGuard},
         },
@@ -211,52 +211,32 @@ impl RoomEventCacheState {
     ) -> Result<Self, EventCacheError> {
         let linked_chunk_id = LinkedChunkId::Room(&room_id);
 
-        // Load the full linked chunk's metadata, so as to feed the order
-        // tracker.
-        //
-        // If loading the full linked chunk failed, we'll clear the event cache,
-        // as it indicates that at some point, there's some malformed data.
-        let mut full_linked_chunk_metadata =
-            match load_linked_chunk_metadata(&store_guard, linked_chunk_id).await {
-                Ok(metas) => metas,
+        // Load the last chunk, and the full linked chunk's metadata, so as to
+        // feed the order tracker.
+        let (last_chunk, chunk_identifier_generator, mut full_linked_chunk_metadata) =
+            load_last_chunk_and_metadata(&store_guard, linked_chunk_id).await?;
+
+        let linked_chunk =
+            match lazy_loader::from_last_chunk(last_chunk, chunk_identifier_generator) {
+                Ok(linked_chunk) => linked_chunk,
                 Err(err) => {
-                    error!("error when loading a linked chunk's metadata from the store: {err}");
+                    error!(
+                        "error when loading a linked chunk's latest chunk from the store: {err}"
+                    );
+
+                    // The metadata no longer reflects the storage, which is
+                    // about to be cleared. Drop it, so that the order
+                    // tracker doesn't start from a stale state.
+                    full_linked_chunk_metadata = None;
 
                     // Try to clear storage for this room.
                     store_guard
                         .handle_linked_chunk_updates(linked_chunk_id, vec![Update::Clear])
                         .await?;
 
-                    // Restart with an empty linked chunk.
                     None
                 }
             };
-
-        let linked_chunk = match store_guard
-            .load_last_chunk(linked_chunk_id)
-            .await
-            .map_err(EventCacheError::from)
-            .and_then(|(last_chunk, chunk_identifier_generator)| {
-                lazy_loader::from_last_chunk(last_chunk, chunk_identifier_generator)
-                    .map_err(EventCacheError::from)
-            }) {
-            Ok(linked_chunk) => linked_chunk,
-            Err(err) => {
-                error!("error when loading a linked chunk's latest chunk from the store: {err}");
-
-                // The metadata no longer reflects the storage, which is about
-                // to be cleared. Drop it, so that the order
-                // tracker doesn't start from a stale state.
-                full_linked_chunk_metadata = None;
-
-                // Try to clear storage for this room.
-                store_guard
-                    .handle_linked_chunk_updates(linked_chunk_id, vec![Update::Clear])
-                    .await?;
-
-                None
-            }
-        };
 
         let mut state = RoomEventCacheState {
             own_user_id,
@@ -772,45 +752,8 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         // Attempt to load the last chunk.
         let linked_chunk_id = LinkedChunkId::Room(&self.state.room_id);
 
-        let mut full_linked_chunk_metadata =
-            match load_linked_chunk_metadata(&self.store, linked_chunk_id).await {
-                Ok(metas) => metas,
-                Err(err) => {
-                    error!("error when reloading a linked chunk's metadata from the store: {err}");
-
-                    // Try to clear storage for this room.
-                    self.store
-                        .handle_linked_chunk_updates(linked_chunk_id, vec![Update::Clear])
-                        .await?;
-
-                    // Restart with an empty linked chunk.
-                    None
-                }
-            };
-
-        let (last_chunk, chunk_identifier_generator) =
-            match self.store.load_last_chunk(linked_chunk_id).await {
-                Ok(pair) => pair,
-
-                Err(err) => {
-                    // If loading the last chunk failed, clear the entire linked
-                    // chunk.
-                    error!("error when reloading a linked chunk from memory: {err}");
-
-                    // The metadata no longer reflects the storage, which is
-                    // about to be cleared. Drop it, so that the order tracker
-                    // doesn't start from a stale state.
-                    full_linked_chunk_metadata = None;
-
-                    // Clear storage for this room.
-                    self.store
-                        .handle_linked_chunk_updates(linked_chunk_id, vec![Update::Clear])
-                        .await?;
-
-                    // Restart with an empty linked chunk.
-                    (None, ChunkIdentifierGenerator::new_from_scratch())
-                }
-            };
+        let (last_chunk, chunk_identifier_generator, full_linked_chunk_metadata) =
+            load_last_chunk_and_metadata(&self.store, linked_chunk_id).await?;
 
         debug!("unloading the linked chunk, and resetting it to its last chunk");
 
@@ -1352,17 +1295,23 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         let timeline_event_diffs = self.room_linked_chunk.updates_as_vector_diffs();
 
         let inserted_gap = if has_new_gap {
-            let chunks =
-                self.store.load_all_chunks(LinkedChunkId::Room(&self.state.room_id)).await?;
-            super::pagination::inspect_ordered_chunks(
-                &self.state.room_id,
-                self.state.gap_snapshot_id,
-                self.state.gap_topology_generation,
-                &super::pagination::order_persisted_chunks(chunks)?,
-            )
-            .gaps
-            .last()
-            .cloned()
+            match self.store.load_all_chunks(LinkedChunkId::Room(&self.state.room_id)).await {
+                Ok(chunks) => super::pagination::inspect_ordered_chunks(
+                    &self.state.room_id,
+                    self.state.gap_snapshot_id,
+                    self.state.gap_topology_generation,
+                    &super::pagination::order_persisted_chunks(chunks)?,
+                )
+                .gaps
+                .last()
+                .cloned(),
+                // The events and the gap are stored already. An older chunk
+                // that can't be read must not fail the sync response.
+                Err(err) => {
+                    error!("error when loading the chunks to describe the inserted gap: {err}");
+                    None
+                }
+            }
         } else {
             None
         };

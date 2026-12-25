@@ -21,10 +21,13 @@ use matrix_sdk_base::{
     deserialized_responses::{TimelineEventKind, UnsignedEventLocation},
     event_cache::{Event, Gap, store::EventCacheStoreLockGuard},
     executor::spawn,
-    linked_chunk::{ChunkMetadata, LinkedChunkId, OwnedLinkedChunkId, Update},
+    linked_chunk::{
+        ChunkIdentifier, ChunkIdentifierGenerator, ChunkMetadata, LinkedChunkId,
+        OwnedLinkedChunkId, RawChunk, Update,
+    },
 };
 use ruma::{EventId, RoomId, events::relation::RelationType, serde::Raw};
-use tracing::trace;
+use tracing::{error, trace};
 
 use super::{
     EventCacheError, Result,
@@ -161,6 +164,63 @@ pub(super) async fn load_linked_chunk_metadata(
     }
 
     Ok(Some(all_chunks))
+}
+
+/// Load the last chunk of a linked chunk, along with the full metadata.
+///
+/// A read error never clears the stored chunks: it says nothing about them, and
+/// the read may work next time.
+///
+/// - If the metadata can't be read, the error is returned.
+/// - If only the last chunk can't be read, a new empty chunk is stored after it
+///   and returned instead. New events can then still be stored: returning the
+///   error would fail every sync response for this room for as long as the
+///   chunk can't be read. Back-pagination retries reading the chunk.
+///
+/// The stored chunks are cleared only if they were read and their links are
+/// malformed.
+pub(super) async fn load_last_chunk_and_metadata(
+    store_guard: &EventCacheStoreLockGuard,
+    linked_chunk_id: LinkedChunkId<'_>,
+) -> Result<(Option<RawChunk<Event, Gap>>, ChunkIdentifierGenerator, Option<Vec<ChunkMetadata>>)> {
+    let mut metadata = match load_linked_chunk_metadata(store_guard, linked_chunk_id).await {
+        Ok(metadata) => metadata,
+        Err(err @ EventCacheError::InvalidLinkedChunkMetadata { .. }) => {
+            error!("a linked chunk is malformed in the store, clearing it: {err}");
+            store_guard.handle_linked_chunk_updates(linked_chunk_id, vec![Update::Clear]).await?;
+            None
+        }
+        Err(err) => return Err(err),
+    };
+
+    let err = match store_guard.load_last_chunk(linked_chunk_id).await {
+        Ok((last_chunk, generator)) => return Ok((last_chunk, generator, metadata)),
+        Err(err) => err,
+    };
+
+    let Some(chunks) = metadata.as_mut() else { return Err(err.into()) };
+    let (Some(max), Some(last)) =
+        (chunks.iter().map(|chunk| chunk.identifier.index()).max(), chunks.last_mut())
+    else {
+        return Err(err.into());
+    };
+
+    error!("error when loading the last chunk of a linked chunk, starting a new one: {err}");
+
+    let previous = Some(last.identifier);
+    let new = ChunkIdentifier::new(max + 1);
+    store_guard
+        .handle_linked_chunk_updates(
+            linked_chunk_id,
+            vec![Update::NewItemsChunk { previous, new, next: None }],
+        )
+        .await?;
+    last.next = Some(new);
+    chunks.push(ChunkMetadata { num_items: 0, previous, identifier: new, next: None });
+
+    let (last_chunk, generator) = store_guard.load_last_chunk(linked_chunk_id).await?;
+
+    Ok((last_chunk, generator, metadata))
 }
 
 /// Propagate linked chunk updates to the store and to the linked chunk update
