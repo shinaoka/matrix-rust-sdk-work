@@ -56,7 +56,14 @@ mod threads;
 #[async_test]
 async fn test_room_timeline_sync_observation_tracks_the_committed_limited_gap() {
     let server = MatrixMockServer::new().await;
-    let client = server.client_builder().build().await;
+    let reads = Arc::new(ControlledMemoryStore::new());
+    let store_config = StoreConfig::new(CrossProcessLockConfig::multi_process("gap-reads"))
+        .event_cache_store(reads.clone());
+    let client = server
+        .client_builder()
+        .on_builder(|builder| builder.store_config(store_config))
+        .build()
+        .await;
 
     let room_id = room_id!("!sync-observation:example.org");
     let room = server.sync_joined_room(&client, room_id).await;
@@ -94,6 +101,7 @@ async fn test_room_timeline_sync_observation_tracks_the_committed_limited_gap() 
     let debug = format!("{observation:?}");
     assert!(!debug.contains(relation_id.as_str()));
     assert!(!debug.contains("secret-prev-batch"));
+    assert_eq!(reads.full_reads(), 0, "gap checks must only request topology");
 }
 
 #[async_test]
@@ -2835,7 +2843,14 @@ async fn test_inspect_and_repair_specific_persisted_timeline_gap() {
     let newest = event_factory.text_msg("newest").event_id(event_id!("$newest")).into_event();
 
     let server = MatrixMockServer::new().await;
-    let client = server.client_builder().build().await;
+    let reads = Arc::new(ControlledMemoryStore::new());
+    let store_config = StoreConfig::new(CrossProcessLockConfig::multi_process("gap-reads"))
+        .event_cache_store(reads.clone());
+    let client = server
+        .client_builder()
+        .on_builder(|builder| builder.store_config(store_config))
+        .build()
+        .await;
     {
         let store = client.event_cache_store().lock().await.unwrap();
         store
@@ -2989,6 +3004,7 @@ async fn test_inspect_and_repair_specific_persisted_timeline_gap() {
             .outcome,
         RoomTimelineGapRepairOutcome::Stale
     );
+    assert_eq!(reads.full_reads(), 0, "gap checks must only request topology");
 }
 
 #[async_test]

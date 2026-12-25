@@ -72,6 +72,37 @@ mod keys {
 /// The database name.
 pub const DATABASE_NAME: &str = "matrix-sdk-event-cache.sqlite3";
 
+// Resolve both ends of the link by their primary keys. Looking for a row
+// whose next field equals the requested ID scans the room's entire chunk list.
+const PREVIOUS_CHUNK_SQL: &str =
+    "SELECT previous.id, previous.previous, previous.next, previous.type
+     FROM linked_chunks AS current
+     JOIN linked_chunks AS previous
+       ON previous.linked_chunk_id = current.linked_chunk_id
+      AND previous.id = current.previous AND previous.next = current.id
+     WHERE current.linked_chunk_id = ? AND current.id = ?";
+
+fn duplicate_events_sql(host_parameters: impl fmt::Display) -> String {
+    // ORDER BY can make SQLite choose the primary key and scan the entire
+    // room. Seek by event ID and sort only the matching positions.
+    format!(
+        "SELECT event_id, chunk_id, position \
+         FROM event_chunks INDEXED BY event_chunks_event_id_idx \
+         WHERE linked_chunk_id = ? AND event_id IN ({host_parameters}) \
+         ORDER BY chunk_id ASC, position ASC",
+    )
+}
+
+const LAST_CHUNK_SQL: &str =
+    "SELECT id, previous, type FROM linked_chunks INDEXED BY linked_chunks_tail_idx
+     WHERE linked_chunk_id = ? AND next IS NULL";
+
+const MAX_CHUNK_ID_SQL: &str = "SELECT MAX(id) FROM linked_chunks WHERE linked_chunk_id = ?";
+
+const CHUNK_METADATA_SQL: &str =
+    "SELECT id, previous, next, CASE WHEN type = 'G' THEN 0 ELSE event_count END
+     FROM linked_chunks WHERE linked_chunk_id = ? ORDER BY id";
+
 /// The string used to identify a chunk of type events, in the `type` field in
 /// the database.
 const CHUNK_TYPE_EVENT_TYPE_STRING: &str = "E";
@@ -866,6 +897,17 @@ async fn run_migrations(conn: &SqliteAsyncConn, version: u8) -> Result<()> {
         .await?;
     }
 
+    if version < 22 {
+        debug!("Upgrading database to version 22");
+        conn.with_immediate_transaction(|txn| {
+            txn.execute_batch(include_str!(
+                "../migrations/event_cache_store/022_index_chunk_tail_and_count_events.sql"
+            ))?;
+            txn.set_db_version(22)
+        })
+        .await?;
+    }
+
     Ok(())
 }
 
@@ -1496,99 +1538,21 @@ impl EventCacheStore for SqliteEventCacheStore {
         &self,
         linked_chunk_id: LinkedChunkId<'_>,
     ) -> Result<Vec<ChunkMetadata>, Self::Error> {
-        let _timer = timer!("method");
-
-        let hashed_linked_chunk_id =
-            self.encryption.encode_linked_chunk(keys::LINKED_CHUNKS, &linked_chunk_id);
-
+        let hashed_id = self.encryption.encode_linked_chunk(keys::LINKED_CHUNKS, &linked_chunk_id);
         self.read()
             .await?
             .with_transaction(move |txn| -> Result<_> {
-                // We want to collect the metadata about each chunk (id, next,
-                // previous), and for event chunks, the number of events in it.
-                // For gaps, the number of events is 0, by convention.
-                //
-                // We've tried different strategies over time:
-                //
-                // - use a `LEFT JOIN` + `COUNT`, which was extremely
-                //   inefficient because it caused a full table traversal for
-                //   each chunk, including for gaps which don't have any events.
-                //   This happened in
-                //   https://github.com/matrix-org/matrix-rust-sdk/pull/5225.
-                // - use a `CASE` statement on the chunk's type: if it's an
-                //   event chunk, run an additional `SELECT` query. It was an
-                //   immense improvement, but still caused one select query per
-                //   event chunk. This happened in
-                //   https://github.com/matrix-org/matrix-rust-sdk/pull/5411.
-                //
-                // The current solution is to run two queries:
-                //
-                // - one to get each chunk and its number of events, by doing a
-                //   single `SELECT` query over the `event_chunks` table,
-                //   grouping by chunk ids. This gives us a list of `(chunk_id,
-                //   num_events)` pairs, which can be transformed into a
-                //   hashmap.
-                // - one to get each chunk's metadata (id, previous, next, type)
-                //   from the database with a `SELECT`, and then use the hashmap
-                //   to get the number of events.
-                //
-                // This strategy minimizes the number of queries to the
-                // database, and keeps them super simple, while doing a bit more
-                // processing here, which is much faster.
-
-                let num_events_by_chunk_ids = txn
-                    .prepare(
-                        "SELECT ec.chunk_id, COUNT(ec.event_id) \
-                        FROM event_chunks as ec \
-                        WHERE ec.linked_chunk_id = ? \
-                        GROUP BY ec.chunk_id",
-                    )?
-                    .query_map((&hashed_linked_chunk_id,), |row| {
-                        Ok((row.get::<_, u64>(0)?, row.get::<_, usize>(1)?))
+                Ok(txn
+                    .prepare(CHUNK_METADATA_SQL)?
+                    .query_map((&hashed_id,), |row| {
+                        Ok(ChunkMetadata {
+                            identifier: ChunkIdentifier::new(row.get(0)?),
+                            previous: row.get::<_, Option<u64>>(1)?.map(ChunkIdentifier::new),
+                            next: row.get::<_, Option<u64>>(2)?.map(ChunkIdentifier::new),
+                            num_items: row.get(3)?,
+                        })
                     })?
-                    .collect::<Result<HashMap<_, _>, _>>()?;
-
-                txn.prepare(
-                    "SELECT \
-                        lc.id, \
-                        lc.previous, \
-                        lc.next, \
-                        lc.type \
-                    FROM linked_chunks as lc \
-                    WHERE lc.linked_chunk_id = ? \
-                    ORDER BY lc.id",
-                )?
-                .query_map((&hashed_linked_chunk_id,), |row| {
-                    Ok((
-                        row.get::<_, u64>(0)?,
-                        row.get::<_, Option<u64>>(1)?,
-                        row.get::<_, Option<u64>>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                })?
-                .map(|data| -> Result<_> {
-                    let (id, previous, next, chunk_type) = data?;
-
-                    // Note: since a gap has 0 events, an alternative could be
-                    // to _not_ retrieve the chunk type, and just let the
-                    // hashmap lookup fail for gaps. However, benchmarking shows
-                    // that this is slightly slower than matching the chunk type
-                    // (around 1%, so in the realm of noise), so we keep the
-                    // explicit check instead.
-                    let num_items = if chunk_type == CHUNK_TYPE_GAP_TYPE_STRING {
-                        0
-                    } else {
-                        num_events_by_chunk_ids.get(&id).copied().unwrap_or(0)
-                    };
-
-                    Ok(ChunkMetadata {
-                        identifier: ChunkIdentifier::new(id),
-                        previous: previous.map(ChunkIdentifier::new),
-                        next: next.map(ChunkIdentifier::new),
-                        num_items,
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()
+                    .collect::<std::result::Result<Vec<_>, _>>()?)
             })
             .await
     }
@@ -1608,24 +1572,13 @@ impl EventCacheStore for SqliteEventCacheStore {
             .read()
             .await?
             .with_transaction(move |txn| -> Result<_> {
-                // Find the latest chunk identifier to generate a `ChunkIdentifierGenerator`, and count the number of chunks.
-                let (observed_max_identifier, number_of_chunks) = txn
-                    .prepare(
-                        "SELECT MAX(id), COUNT(*) FROM linked_chunks WHERE linked_chunk_id = ?"
-                    )?
-                    .query_one(
-                        (&hashed_linked_chunk_id,),
-                        |row| {
-                            Ok((
-                                // Read the `MAX(id)` as an `Option<u64>`
-                                // instead of `u64` in case the `SELECT` returns
-                                // nothing. Indeed, if it returns no line, the
-                                // `MAX(id)` is set to `Null`.
-                                row.get::<_, Option<u64>>(0)?,
-                                row.get::<_, u64>(1)?,
-                            ))
-                        }
-                    )?;
+                // The maximum ID seeds the generator and tells us whether there
+                // are any chunks. The ID order is unrelated to timeline order.
+                let observed_max_identifier: Option<u64> = txn.query_one(
+                    MAX_CHUNK_ID_SQL,
+                    (&hashed_linked_chunk_id,),
+                    |row| row.get(0),
+                )?;
 
                 let chunk_identifier_generator = match observed_max_identifier {
                     Some(max_observed_identifier) => {
@@ -1638,9 +1591,7 @@ impl EventCacheStore for SqliteEventCacheStore {
 
                 // Find the last chunk.
                 let Some((chunk_identifier, previous_chunk, chunk_type)) = txn
-                    .prepare(
-                        "SELECT id, previous, type FROM linked_chunks WHERE linked_chunk_id = ? AND next IS NULL"
-                    )?
+                    .prepare(LAST_CHUNK_SQL)?
                     .query_one(
                         (&hashed_linked_chunk_id,),
                         |row| {
@@ -1655,7 +1606,7 @@ impl EventCacheStore for SqliteEventCacheStore {
                 else {
                     // Chunk is not found and there are zero chunks for this
                     // room, this is consistent, all good.
-                    if number_of_chunks == 0 {
+                    if observed_max_identifier.is_none() {
                         return Ok((None, chunk_identifier_generator));
                     }
                     // Chunk is not found **but** there are chunks for this
@@ -1701,25 +1652,16 @@ impl EventCacheStore for SqliteEventCacheStore {
             self.encryption.encode_linked_chunk(keys::LINKED_CHUNKS, &linked_chunk_id);
         let encryption = self.encryption.clone();
 
-        self
-            .read()
+        self.read()
             .await?
             .with_transaction(move |txn| -> Result<_> {
-                // Find the chunk before the chunk identified by `before_chunk_identifier`.
+                // Find the chunk before the chunk identified by
+                // `before_chunk_identifier`.
                 let Some((chunk_identifier, previous_chunk, next_chunk, chunk_type)) = txn
-                    .prepare(
-                        "SELECT id, previous, next, type FROM linked_chunks WHERE linked_chunk_id = ? AND next = ?"
-                    )?
+                    .prepare(PREVIOUS_CHUNK_SQL)?
                     .query_one(
                         (&hashed_linked_chunk_id, before_chunk_identifier.index()),
-                        |row| {
-                            Ok((
-                                row.get::<_, u64>(0)?,
-                                row.get::<_, Option<u64>>(1)?,
-                                row.get::<_, Option<u64>>(2)?,
-                                row.get::<_, String>(3)?,
-                            ))
-                        }
+                        Self::map_row_to_chunk,
                     )
                     .optional()?
                 else {
@@ -1734,7 +1676,7 @@ impl EventCacheStore for SqliteEventCacheStore {
                     previous_chunk,
                     chunk_identifier,
                     next_chunk,
-                    &chunk_type
+                    &chunk_type,
                 )?;
 
                 Ok(Some(last_chunk))
@@ -1943,13 +1885,8 @@ impl EventCacheStore for SqliteEventCacheStore {
                     event_ids_and_hashed_event_ids,
                     None,
                     move |txn, event_ids_and_hashed_event_ids| {
-                        let query = format!(
-                            "SELECT event_id, chunk_id, position \
-                            FROM event_chunks \
-                            WHERE linked_chunk_id = ? AND event_id IN ({}) \
-                            ORDER BY chunk_id ASC, position ASC",
-                            event_ids_and_hashed_event_ids.host_parameters(),
-                        );
+                        let query =
+                            duplicate_events_sql(event_ids_and_hashed_event_ids.host_parameters());
 
                         let parameters = params_from_iter(
                             // parameter for `linked_chunk_id = ?`
@@ -2441,6 +2378,114 @@ mod tests {
         Ok(SqliteEventCacheStore::open(tmpdir_path.to_str().unwrap(), None).await.unwrap())
     }
 
+    // Use the production statements and schema keys. Counting SQLite VM steps
+    // catches a scan even when the database fits entirely in the page cache.
+    #[test]
+    fn search_cursor_reads_use_index_lookups() {
+        use rusqlite::{Connection, StatementStatus};
+
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys = ON;
+            CREATE TABLE linked_chunks (
+                linked_chunk_id BLOB, id INTEGER, previous INTEGER, next INTEGER, type TEXT,
+                PRIMARY KEY (linked_chunk_id, id)
+            ) WITHOUT ROWID;
+            CREATE TABLE event_chunks (
+                linked_chunk_id BLOB, chunk_id INTEGER, position INTEGER, event_id BLOB NOT NULL,
+                PRIMARY KEY (linked_chunk_id, chunk_id, position),
+                UNIQUE (linked_chunk_id, event_id),
+                FOREIGN KEY (linked_chunk_id, chunk_id)
+                    REFERENCES linked_chunks(linked_chunk_id, id) ON DELETE CASCADE
+            ) WITHOUT ROWID;
+            CREATE INDEX event_chunks_event_id_idx ON event_chunks(event_id);
+            WITH RECURSIVE seq(i) AS (
+                VALUES(0) UNION ALL SELECT i + 1 FROM seq WHERE i < 9999
+            )
+            INSERT INTO linked_chunks
+            SELECT 'room', i, NULLIF(i - 1, -1), NULLIF(i + 1, 10000), 'E' FROM seq;
+            WITH positions(p) AS (VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9))
+            INSERT INTO event_chunks
+            SELECT linked_chunk_id, id, p, 'event' || id || ':' || p
+            FROM linked_chunks CROSS JOIN positions;
+            INSERT INTO linked_chunks VALUES ('other', 0, NULL, NULL, 'E');",
+        )
+        .unwrap();
+
+        db.execute_batch(include_str!(
+            "../migrations/event_cache_store/022_index_chunk_tail_and_count_events.sql"
+        ))
+        .unwrap();
+
+        let mut previous = db.prepare(super::PREVIOUS_CHUNK_SQL).unwrap();
+        let chunks = previous
+            .query_map(("room", 9500), |row| row.get::<_, u64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(chunks, [9499]);
+
+        let mut duplicates = db.prepare(&super::duplicate_events_sql("?,?")).unwrap();
+        let positions = duplicates
+            .query_map(("room", "event9000:2", "event3:7"), |row| row.get::<_, u64>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(positions, [3, 9000]);
+
+        let mut tail = db.prepare(super::LAST_CHUNK_SQL).unwrap();
+        let tail_ids = tail
+            .query_map(["room"], |row| row.get::<_, u64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(tail_ids, [9999]);
+        let mut max_id = db.prepare(super::MAX_CHUNK_ID_SQL).unwrap();
+        assert_eq!(max_id.query_row(["room"], |row| row.get::<_, u64>(0)).unwrap(), 9999);
+
+        let lookup_steps = [
+            previous.get_status(StatementStatus::VmStep),
+            duplicates.get_status(StatementStatus::VmStep),
+            tail.get_status(StatementStatus::VmStep),
+            max_id.get_status(StatementStatus::VmStep),
+        ];
+        assert!(lookup_steps.iter().all(|steps| *steps < 200), "{lookup_steps:?}");
+
+        let mut metadata = db.prepare(super::CHUNK_METADATA_SQL).unwrap();
+        let read_counts = |stmt: &mut rusqlite::Statement<'_>, room: &str| {
+            stmt.query_map([room], |row| row.get::<_, usize>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let counts = read_counts(&mut metadata, "room");
+        assert_eq!(counts, vec![10; 10000]);
+        let metadata_steps = metadata.get_status(StatementStatus::VmStep);
+        assert!(metadata_steps < 200000, "metadata walked event rows: {metadata_steps} steps");
+
+        // Counts from the migration and subsequent writes agree, including an
+        // old writer that only names the original columns and a rolled-back
+        // write.
+        db.execute_batch(
+            "BEGIN;
+             DELETE FROM event_chunks WHERE linked_chunk_id = 'room' AND chunk_id = 0;
+             ROLLBACK;
+             UPDATE event_chunks SET linked_chunk_id = 'other'
+                WHERE linked_chunk_id = 'room' AND chunk_id = 0 AND position = 0;
+             DELETE FROM event_chunks
+                WHERE linked_chunk_id = 'room' AND chunk_id = 0 AND position = 1;
+             INSERT INTO event_chunks (linked_chunk_id,chunk_id,position,event_id)
+                VALUES ('room',0,11,'new-event');
+             DELETE FROM linked_chunks WHERE linked_chunk_id = 'room' AND id = 1;",
+        )
+        .unwrap();
+        let counts = read_counts(&mut metadata, "room");
+        assert_eq!(counts.len(), 9999);
+        assert_eq!(counts[0], 9);
+        assert!(counts[1..].iter().all(|count| *count == 10));
+        assert_eq!(read_counts(&mut metadata, "other"), [1]);
+    }
+
     event_cache_store_integration_tests!();
     event_cache_store_integration_tests_time!();
 
@@ -2797,6 +2842,11 @@ mod tests {
             )
             .await
             .unwrap();
+
+        let metadata = store.load_all_chunks_metadata(linked_chunk_id).await.unwrap();
+        assert_eq!(metadata.iter().map(|chunk| chunk.num_items).collect::<Vec<_>>(), [2, 0, 2]);
+        assert_eq!(metadata[0].next, Some(CId::new(1)));
+        assert_eq!(metadata[2].previous, Some(CId::new(1)));
 
         // Corrupt only the non-boundary bodies.
         corrupt_event_content(&store, event_id!("$a")).await;

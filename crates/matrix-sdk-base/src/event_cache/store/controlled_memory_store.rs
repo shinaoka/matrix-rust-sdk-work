@@ -17,7 +17,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -36,7 +36,7 @@ use tokio::sync::Notify;
 
 use super::{
     super::{Event, Gap, thread::ThreadInfo},
-    EventCacheStore, EventCacheStoreError, MemoryStore, Result,
+    EventCacheStore, EventCacheStoreError, MemoryStore, PersistedChunkTopology, Result,
 };
 
 /// The linked chunk and updates of each store transaction, in write order.
@@ -54,6 +54,7 @@ type RecordedWrites = Arc<Mutex<Vec<(OwnedLinkedChunkId, Vec<Update<Event, Gap>>
 #[derive(Debug, Clone, Default)]
 pub struct ControlledMemoryStore {
     inner: MemoryStore,
+    full_reads: Arc<AtomicUsize>,
     writes_blocked: Arc<AtomicBool>,
     writes_failing: Arc<AtomicBool>,
     fail_last_chunk_load: Arc<AtomicBool>,
@@ -69,6 +70,11 @@ impl ControlledMemoryStore {
     /// Create a new store, which neither blocks nor fails writes.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Direct requests for all persisted events, excluding topology queries.
+    pub fn full_reads(&self) -> usize {
+        self.full_reads.load(Ordering::SeqCst)
     }
 
     /// Block linked chunk writes until [`Self::unblock_writes`] is called.
@@ -180,7 +186,15 @@ impl EventCacheStore for ControlledMemoryStore {
         &self,
         linked_chunk_id: LinkedChunkId<'_>,
     ) -> Result<Vec<RawChunk<Event, Gap>>, Self::Error> {
+        self.full_reads.fetch_add(1, Ordering::SeqCst);
         self.inner.load_all_chunks(linked_chunk_id).await
+    }
+
+    async fn load_chunk_topology(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+    ) -> Result<PersistedChunkTopology, Self::Error> {
+        self.inner.load_chunk_topology(linked_chunk_id).await
     }
 
     async fn load_all_chunks_metadata(
