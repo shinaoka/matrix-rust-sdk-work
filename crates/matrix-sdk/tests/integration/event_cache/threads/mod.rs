@@ -170,6 +170,52 @@ async fn test_thread_contains_its_root_event() {
     assert!(thread_stream.is_empty());
 }
 
+/// `/relations` starts from the end of a thread without a token, so opening a
+/// thread the cache knows nothing about must not wait for one from sync.
+#[async_test]
+async fn test_first_pagination_of_an_empty_thread_does_not_wait_for_a_token() {
+    let server = MatrixMockServer::new().await;
+    let client = client_with_threading_support(&server).await;
+    let room_id = room_id!("!galette:saucisse.bzh");
+    let thread_root_id = event_id!("$thread_root");
+    let thread_resp_id = event_id!("$thread_resp");
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
+    server.sync_joined_room(&client, room_id).await;
+
+    server
+        .mock_room_relations()
+        .match_target_event(thread_root_id.to_owned())
+        .ok(RoomRelationsResponseTemplate::default().events(vec![
+            f.text_msg("that's a good point")
+                .in_thread(thread_root_id, thread_root_id)
+                .event_id(thread_resp_id)
+                .into_raw(),
+        ]))
+        .mock_once()
+        .mount()
+        .await;
+    server
+        .mock_room_event()
+        .match_event_id()
+        .ok(f.text_msg("Thread root").event_id(thread_root_id).into())
+        .mock_once()
+        .mount()
+        .await;
+
+    let (thread_event_cache, _drop_handles) =
+        client.event_cache().unwrap().thread(room_id, thread_root_id).await.unwrap();
+    let outcome =
+        timeout(thread_event_cache.pagination().run_backwards_once(42), Duration::from_secs(1))
+            .await
+            .expect("the first pagination does not wait for a token")
+            .unwrap();
+
+    assert!(outcome.reached_start);
+    let (events, _) = thread_event_cache.subscribe().await.unwrap();
+    let ids: Vec<_> = events.iter().filter_map(|event| event.event_id()).collect();
+    assert_eq!(ids, [thread_root_id, thread_resp_id]);
+}
+
 #[async_test]
 async fn test_ignored_user_empties_threads() {
     let server = MatrixMockServer::new().await;

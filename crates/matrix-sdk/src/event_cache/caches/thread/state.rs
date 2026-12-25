@@ -24,9 +24,7 @@ use matrix_sdk_base::{
     apply_redaction, check_validity_of_replacement_events,
     deserialized_responses::ThreadSummary,
     event_cache::{Event, Gap, store::EventCacheStoreLockGuard, thread::ThreadInfo},
-    linked_chunk::{
-        ChunkIdentifierGenerator, LinkedChunkId, OwnedLinkedChunkId, Position, Update, lazy_loader,
-    },
+    linked_chunk::{LinkedChunkId, OwnedLinkedChunkId, Position, Update, lazy_loader},
     serde_helpers::extract_redaction_target,
     sync::Timeline,
 };
@@ -46,10 +44,10 @@ use super::super::super::redecryptor::MaybeResolvedEvent;
 use super::{
     super::{
         super::{
-            EventCacheError, Result,
+            Result,
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
             persistence::{
-                find_event, find_event_with_relations, load_linked_chunk_metadata,
+                find_event, find_event_with_relations, load_last_chunk_and_metadata,
                 send_updates_to_store,
             },
             states::{ReloadPreprocessing, StateLockReadGuard, StateLockWriteGuard},
@@ -160,52 +158,32 @@ impl ThreadEventCacheState {
             .await?
             .expect("The default `ThreadInfo` has been created, it cannot be `None`");
 
-        // Load the full linked chunk's metadata, so as to feed the order
-        // tracker.
-        //
-        // If loading the full linked chunk failed, we'll clear the event cache,
-        // as it indicates that at some point, there's some malformed data.
-        let mut full_linked_chunk_metadata =
-            match load_linked_chunk_metadata(&store_guard, linked_chunk_id).await {
-                Ok(metas) => metas,
+        // Load the last chunk, and the full linked chunk's metadata, so as to
+        // feed the order tracker.
+        let (last_chunk, chunk_identifier_generator, mut full_linked_chunk_metadata) =
+            load_last_chunk_and_metadata(&store_guard, linked_chunk_id).await?;
+
+        let linked_chunk =
+            match lazy_loader::from_last_chunk(last_chunk, chunk_identifier_generator) {
+                Ok(linked_chunk) => linked_chunk,
                 Err(err) => {
-                    error!("error when loading a linked chunk's metadata from the store: {err}");
+                    error!(
+                        "error when loading a linked chunk's latest chunk from the store: {err}"
+                    );
+
+                    // The metadata no longer reflects the storage, which is
+                    // about to be cleared. Drop it, so that the order
+                    // tracker doesn't start from a stale state.
+                    full_linked_chunk_metadata = None;
 
                     // Try to clear storage for this thread.
                     store_guard
                         .handle_linked_chunk_updates(linked_chunk_id, vec![Update::Clear])
                         .await?;
 
-                    // Restart with an empty linked chunk.
                     None
                 }
             };
-
-        let linked_chunk = match store_guard
-            .load_last_chunk(linked_chunk_id)
-            .await
-            .map_err(EventCacheError::from)
-            .and_then(|(last_chunk, chunk_identifier_generator)| {
-                lazy_loader::from_last_chunk(last_chunk, chunk_identifier_generator)
-                    .map_err(EventCacheError::from)
-            }) {
-            Ok(linked_chunk) => linked_chunk,
-            Err(err) => {
-                error!("error when loading a linked chunk's latest chunk from the store: {err}");
-
-                // The metadata no longer reflects the storage, which is about
-                // to be cleared. Drop it, so that the order
-                // tracker doesn't start from a stale state.
-                full_linked_chunk_metadata = None;
-
-                // Try to clear storage for this thread.
-                store_guard
-                    .handle_linked_chunk_updates(linked_chunk_id, vec![Update::Clear])
-                    .await?;
-
-                None
-            }
-        };
 
         Ok(ThreadEventCacheState {
             room_id,
@@ -243,41 +221,8 @@ impl ThreadEventCacheState {
         // Attempt to load the last chunk.
         let linked_chunk_id = LinkedChunkId::Thread(&self.room_id, &self.thread_id);
 
-        let mut full_linked_chunk_metadata =
-            match load_linked_chunk_metadata(store, linked_chunk_id).await {
-                Ok(metas) => metas,
-                Err(err) => {
-                    error!("error when reloading a linked chunk's metadata from the store: {err}");
-
-                    // Try to clear storage for this thread.
-                    store.handle_linked_chunk_updates(linked_chunk_id, vec![Update::Clear]).await?;
-
-                    // Restart with an empty linked chunk.
-                    None
-                }
-            };
-
-        let (last_chunk, chunk_identifier_generator) =
-            match store.load_last_chunk(linked_chunk_id).await {
-                Ok(pair) => pair,
-
-                Err(err) => {
-                    // If loading the last chunk failed, clear the entire linked
-                    // chunk.
-                    error!("error when reloading a linked chunk from memory: {err}");
-
-                    // The metadata no longer reflects the storage, which is
-                    // about to be cleared. Drop it, so that the order tracker
-                    // doesn't start from a stale state.
-                    full_linked_chunk_metadata = None;
-
-                    // Clear storage for this thread.
-                    store.handle_linked_chunk_updates(linked_chunk_id, vec![Update::Clear]).await?;
-
-                    // Restart with an empty linked chunk.
-                    (None, ChunkIdentifierGenerator::new_from_scratch())
-                }
-            };
+        let (last_chunk, chunk_identifier_generator, full_linked_chunk_metadata) =
+            load_last_chunk_and_metadata(store, linked_chunk_id).await?;
 
         debug!("unloading the linked chunk, and resetting it to its last chunk");
 

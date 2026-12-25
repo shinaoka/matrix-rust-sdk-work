@@ -1607,6 +1607,19 @@ impl<P: RoomDataProvider> TimelineController<P> {
         txn.commit();
     }
 
+    /// Remove the timeline start item, if there is one: the oldest events have
+    /// been unloaded from the event cache.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub(super) async fn remove_timeline_start(&self) {
+        let mut state = self.state.write().await;
+        let mut txn = state.transaction();
+        if txn.items.get(0).is_some_and(|item| item.is_timeline_start()) {
+            txn.items.remove(0);
+        }
+        txn.commit();
+    }
+
     /// Create a [`EmbeddedEvent`] from an arbitrary event, be it in the
     /// timeline or not.
     ///

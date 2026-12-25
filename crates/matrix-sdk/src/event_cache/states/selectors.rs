@@ -17,7 +17,7 @@
 
 use std::collections::hash_map::Entry;
 
-use ruma::{OwnedEventId, OwnedRoomId};
+use ruma::{OwnedEventId, OwnedRoomId, RoomId};
 
 use super::{
     super::EventCacheError, EventFocusedCacheKey, EventFocusedCacheState, PinnedEventsCacheState,
@@ -40,6 +40,14 @@ pub trait CacheState {
     /// It returns `true` if it's been inserted, `false` otherwise, i.e. if the
     /// place is occupied.
     fn insert_once(&self, state: &mut State, cache_state: Self::Item) -> bool;
+
+    /// The room whose unloaded room-timeline history must be rehydrated
+    /// before a write access to this selection is handed out (#2614).
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    fn room_to_rehydrate(&self) -> Option<&RoomId> {
+        None
+    }
 }
 
 /// Select all states ([`RoomEventCacheState`], [`ThreadEventCacheState`],
@@ -67,6 +75,10 @@ impl CacheState for AllStatesSelector {
 
     fn insert_once(&self, _state: &mut State, _cache_state: Self::Item) -> bool {
         false
+    }
+
+    fn room_to_rehydrate(&self) -> Option<&RoomId> {
+        Some(&self.0)
     }
 }
 
@@ -97,17 +109,29 @@ impl CacheState for RoomStateSelector {
         state.by_room.get_mut(&self.0).and_then(|state_for_room| state_for_room.room.as_mut())
     }
 
-    fn insert_once(&self, state: &mut State, cache_state: Self::Item) -> bool {
+    fn insert_once(&self, state: &mut State, mut cache_state: Self::Item) -> bool {
+        let unload_unretained = state.history_policy.unload_unretained;
         let room = &mut state.by_room.entry(self.0.clone()).or_default().room;
 
         match room {
             Some(_) => false,
             None => {
+                // #2614: a room cache created while unretained history is
+                // unloaded (at startup, or by a lookup) starts as an unloaded
+                // sentinel instead of keeping the last chunk it just read.
+                let unloaded = unload_unretained && cache_state.start_unloaded();
                 room.replace(cache_state);
+                if unloaded {
+                    state.history_policy.unloads += 1;
+                }
 
                 true
             }
         }
+    }
+
+    fn room_to_rehydrate(&self) -> Option<&RoomId> {
+        Some(&self.0)
     }
 }
 

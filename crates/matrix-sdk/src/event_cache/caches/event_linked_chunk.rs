@@ -588,6 +588,25 @@ impl EventLinkedChunk {
         })
     }
 
+    /// Unload, from memory only, every chunk before `new_first_chunk`.
+    ///
+    /// The updates destined to the store must have been taken before calling
+    /// this method, because those pushed after are discarded: the unloaded
+    /// chunks remain in the store.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub(in super::super) fn unload_chunks_before(
+        &mut self,
+        new_first_chunk: ChunkIdentifier,
+    ) -> Result<(), LazyLoaderError> {
+        // The unloaded chunks still have a position in the room.
+        self.inhibit_updates_to_ordering_tracker(move |this| {
+            let result = lazy_loader::unload_chunks_before(&mut this.chunks, new_first_chunk);
+            let _ = this.store_updates().take();
+            result
+        })
+    }
+
     /// Prepends a lazily-loaded chunk at the beginning of the linked chunk.
     #[instrument(err, skip_all, fields(sentry = true))]
     pub(in super::super) fn insert_new_chunk_as_first(

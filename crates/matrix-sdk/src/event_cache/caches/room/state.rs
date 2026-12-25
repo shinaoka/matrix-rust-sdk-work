@@ -28,7 +28,10 @@ use eyeball::SharedObservable;
 use eyeball_im::VectorDiff;
 use matrix_sdk_base::{
     RoomInfoNotableUpdateReasons, apply_redaction,
-    event_cache::{Event, Gap, store::EventCacheStoreLockGuard},
+    event_cache::{
+        Event, Gap,
+        store::{EventCacheStoreError, EventCacheStoreLockGuard},
+    },
     linked_chunk::{
         ChunkContent, ChunkIdentifierGenerator, LinkedChunkId, OwnedLinkedChunkId, Position,
         Update, lazy_loader,
@@ -54,24 +57,28 @@ use super::super::super::redecryptor::MaybeResolvedEvent;
 use super::{
     super::{
         super::{
-            EventCacheError,
+            EventCacheError, EventsOrigin,
             back_pagination_queue::BackPaginationQueue,
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
             persistence::{
                 find_event, find_event_relations, find_event_with_relations,
-                load_linked_chunk_metadata, send_updates_to_store,
+                load_last_chunk_and_metadata, send_updates_to_store,
             },
             states::{ReloadPreprocessing, StateLockReadGuard, StateLockWriteGuard},
         },
-        EventLocation,
+        EventLocation, TimelineVectorDiffs,
         event_linked_chunk::EventLinkedChunk,
         pagination::SharedPaginationStatus,
         read_receipts::{
-            MaybeReceiptEventContent, RoomReadReceiptEventFilter, compute_unread_counts,
+            MaybeReceiptEventContent, RoomReadReceiptEventFilter,
+            compute_unread_counts_with_carry_over,
         },
         subscriber::SubscribersHandle,
     },
-    RFindMapOutcome, RoomEventCacheUpdateSender,
+    RFindMapOutcome, RoomEventCacheUpdate, RoomEventCacheUpdateSender,
+    history_trim::{
+        RoomHistoryTrimOptions, RoomHistoryTrimOutcome, RoomHistoryTrimRefusal, TrimPlan,
+    },
     local_window::{self, EventLocalWindow},
     sort_positions_descending,
 };
@@ -142,6 +149,45 @@ pub struct RoomEventCacheState {
     /// together with the items pushed after them (#2011). Only safe because
     /// removals precede pushes in the store.
     pending_store_only_updates: Vec<Update<Event, Gap>>,
+
+    /// Koushi #2614: the embedder keeps this room's resident history (the
+    /// room is in its recently-opened set). Only meaningful while the event
+    /// cache's unload policy is enabled.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    history_retained: bool,
+
+    /// Koushi #2614: the in-memory linked chunk has been unloaded to an empty
+    /// sentinel while the store keeps every chunk. Any write access rehydrates
+    /// the last persisted chunk first (see `CacheStateLock::write`).
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    history_unloaded: bool,
+
+    /// Koushi #2614: embedder work that needs the resident linked chunk to
+    /// survive between its own steps (a network history crawl keeps its
+    /// back-pagination position there). Counted; a pinned room never
+    /// unloads.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    history_pins: u32,
+
+    /// Koushi #2614: the room's unread counts cover events that are no longer
+    /// resident, because its history was unloaded at least once since a read
+    /// receipt was last resident. While set, a recount that finds no receipt
+    /// keeps the previous counts and adds only the live events of the batch,
+    /// instead of resetting to the resident events. Cleared when a resident
+    /// receipt makes the counts exact again.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    unread_counts_partial: bool,
+
+    /// Koushi #2614: set while `handle_sync` post-processes its new live
+    /// events, so the carry-over above counts sync events only (never events
+    /// reloaded by pagination or replaced after decryption).
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    post_processing_live_sync_batch: bool,
 }
 
 impl RoomEventCacheState {
@@ -171,52 +217,32 @@ impl RoomEventCacheState {
     ) -> Result<Self, EventCacheError> {
         let linked_chunk_id = LinkedChunkId::Room(&room_id);
 
-        // Load the full linked chunk's metadata, so as to feed the order
-        // tracker.
-        //
-        // If loading the full linked chunk failed, we'll clear the event cache,
-        // as it indicates that at some point, there's some malformed data.
-        let mut full_linked_chunk_metadata =
-            match load_linked_chunk_metadata(&store_guard, linked_chunk_id).await {
-                Ok(metas) => metas,
+        // Load the last chunk, and the full linked chunk's metadata, so as to
+        // feed the order tracker.
+        let (last_chunk, chunk_identifier_generator, mut full_linked_chunk_metadata) =
+            load_last_chunk_and_metadata(&store_guard, linked_chunk_id).await?;
+
+        let linked_chunk =
+            match lazy_loader::from_last_chunk(last_chunk, chunk_identifier_generator) {
+                Ok(linked_chunk) => linked_chunk,
                 Err(err) => {
-                    error!("error when loading a linked chunk's metadata from the store: {err}");
+                    error!(
+                        "error when loading a linked chunk's latest chunk from the store: {err}"
+                    );
+
+                    // The metadata no longer reflects the storage, which is
+                    // about to be cleared. Drop it, so that the order
+                    // tracker doesn't start from a stale state.
+                    full_linked_chunk_metadata = None;
 
                     // Try to clear storage for this room.
                     store_guard
                         .handle_linked_chunk_updates(linked_chunk_id, vec![Update::Clear])
                         .await?;
 
-                    // Restart with an empty linked chunk.
                     None
                 }
             };
-
-        let linked_chunk = match store_guard
-            .load_last_chunk(linked_chunk_id)
-            .await
-            .map_err(EventCacheError::from)
-            .and_then(|(last_chunk, chunk_identifier_generator)| {
-                lazy_loader::from_last_chunk(last_chunk, chunk_identifier_generator)
-                    .map_err(EventCacheError::from)
-            }) {
-            Ok(linked_chunk) => linked_chunk,
-            Err(err) => {
-                error!("error when loading a linked chunk's latest chunk from the store: {err}");
-
-                // The metadata no longer reflects the storage, which is about
-                // to be cleared. Drop it, so that the order
-                // tracker doesn't start from a stale state.
-                full_linked_chunk_metadata = None;
-
-                // Try to clear storage for this room.
-                store_guard
-                    .handle_linked_chunk_updates(linked_chunk_id, vec![Update::Clear])
-                    .await?;
-
-                None
-            }
-        };
 
         let mut state = RoomEventCacheState {
             own_user_id,
@@ -238,6 +264,11 @@ impl RoomEventCacheState {
             pending_redactions,
             gap_topology_generation: 0,
             gap_snapshot_id: NEXT_GAP_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
+            history_retained: false,
+            history_unloaded: false,
+            history_pins: 0,
+            unread_counts_partial: false,
+            post_processing_live_sync_batch: false,
         };
 
         state.rebuild_pending_redactions_with_store(&store_guard).await?;
@@ -265,7 +296,67 @@ impl RoomEventCacheState {
             events: stats.items,
             gap_chunks: stats.gaps,
             subscribers: self.subscribers_handle.count() as u64,
+            history_unloaded: self.history_unloaded,
+            history_retained: self.history_retained,
+            history_pinned: self.history_pins > 0,
         }
+    }
+
+    /// Whether the in-memory history has been unloaded (#2614).
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub fn history_unloaded(&self) -> bool {
+        self.history_unloaded
+    }
+
+    /// Record whether the embedder retains this room's resident history.
+    pub(in super::super::super) fn set_history_retained(&mut self, retained: bool) {
+        self.history_retained = retained;
+    }
+
+    /// Add (`true`) or remove (`false`) one embedder pin (#2614).
+    pub(in super::super::super) fn change_history_pin(&mut self, pin: bool) {
+        self.history_pins = if pin {
+            self.history_pins.saturating_add(1)
+        } else {
+            self.history_pins.saturating_sub(1)
+        };
+    }
+
+    /// Whether unloading is allowed now: no subscriber observes the linked
+    /// chunk, no pagination is running and nothing is queued for the store.
+    pub(in super::super::super) fn can_unload_history(&self) -> bool {
+        !self.history_unloaded
+            && !self.history_retained
+            && self.history_pins == 0
+            && self.subscribers_handle.count() == 0
+            && !matches!(self.pagination_status.get(), SharedPaginationStatus::Paginating { .. })
+            && self.pending_store_only_updates.is_empty()
+    }
+
+    /// Start a freshly loaded state unloaded (#2614): the cache is being
+    /// created while unretained history is unloaded, nothing observes it yet
+    /// and nothing is queued for the store, so the chunk it just read is
+    /// dropped without a flush. Returns whether it was unloaded.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub(in super::super::super) fn start_unloaded(&mut self) -> bool {
+        // An empty load holds no payload; unloading it would only cost a
+        // rehydration on the first write.
+        if !self.can_unload_history() || self.room_linked_chunk.events().next().is_none() {
+            return false;
+        }
+        if self
+            .room_linked_chunk
+            .shrink_to_last_reloaded_chunk(None, ChunkIdentifierGenerator::new_from_scratch(), None)
+            .is_err()
+        {
+            return false;
+        }
+        let _ = self.room_linked_chunk.updates_as_vector_diffs();
+        self.history_unloaded = true;
+        self.unread_counts_partial = true;
+        true
     }
 
     pub(super) fn pending_redactions_for(
@@ -380,11 +471,23 @@ impl RoomEventCacheState {
             let Some(redaction) = redaction else {
                 continue;
             };
-            let Some((location, mut target)) =
-                find_event(&target_id, &self.room_id, &self.room_linked_chunk, store).await?
-            else {
-                continue;
-            };
+            let (location, mut target) =
+                match find_event(&target_id, &self.room_id, &self.room_linked_chunk, store).await {
+                    Ok(Some(found)) => found,
+                    Ok(None) => continue,
+                    // The target is stored but can't be decoded. Keep its
+                    // redaction pending: failing here would fail every sync for
+                    // this room.
+                    Err(EventCacheError::Storage(
+                        err @ (EventCacheStoreError::Encryption(_)
+                        | EventCacheStoreError::Serialization(_)
+                        | EventCacheStoreError::InvalidData { .. }),
+                    )) => {
+                        error!("skipping a redacted event that can't be decoded: {err}");
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
 
             if !Self::apply_redaction_to_event(&mut target, &redaction, &self.room_version_rules) {
                 continue;
@@ -429,8 +532,15 @@ impl<'a> StateLockReadGuard<'a, RoomEventCacheState> {
     /// See documentation of [`RoomEventCache::find_event_local_window`].
     ///
     /// [`RoomEventCache::find_event_local_window`]: super::RoomEventCache::find_event_local_window
-    pub fn local_window_around(&self, event_id: &EventId) -> Option<EventLocalWindow> {
-        local_window::window_around(&self.state.room_linked_chunk, event_id)
+    pub async fn local_window_around(
+        &self,
+        event_id: &EventId,
+    ) -> Result<Option<EventLocalWindow>, EventCacheError> {
+        if let Some(window) = local_window::window_around(&self.state.room_linked_chunk, event_id) {
+            return Ok(Some(window));
+        }
+
+        local_window::stored_window_around(&self.store, &self.state.room_id, event_id).await
     }
 
     /// Return the monotonic persisted gap-topology generation.
@@ -517,17 +627,36 @@ impl<'a> StateLockReadGuard<'a, RoomEventCacheState> {
             return Ok(RFindMapOutcome::ReachedLimit);
         }
 
-        // Events behind an in-memory gap are unknown, so they may be newer than
-        // anything stored before it.
-        if self.state.room_linked_chunk.rgap().is_some() {
-            return Ok(RFindMapOutcome::ReachedGap);
-        }
-
         let linked_chunk_id = LinkedChunkId::Room(&self.state.room_id);
-        let first_chunk_id = self.state.room_linked_chunk.first_chunk().identifier();
-        let mut prev_chunk_id = first_chunk_id;
 
-        for _ in 0..max_stored_chunks {
+        // #2614: an unloaded room keeps nothing in memory, so the walk starts
+        // at the persisted tail instead of before the (empty) sentinel chunk.
+        // The chunks read here are transient and never become resident.
+        let mut remaining = max_stored_chunks;
+        let mut prev_chunk_id = if self.state.history_unloaded {
+            let (Some(last_chunk), _) = self.store.load_last_chunk(linked_chunk_id).await? else {
+                return Ok(RFindMapOutcome::ReachedStart);
+            };
+            remaining -= 1;
+            match last_chunk.content {
+                ChunkContent::Gap(_) => return Ok(RFindMapOutcome::ReachedGap),
+                ChunkContent::Items(events) => {
+                    if let Some(found) = events.iter().rev().find_map(&mut predicate) {
+                        return Ok(RFindMapOutcome::Found(found));
+                    }
+                }
+            }
+            last_chunk.identifier
+        } else {
+            // Events behind an in-memory gap are unknown, so they may be newer
+            // than anything stored before it.
+            if self.state.room_linked_chunk.rgap().is_some() {
+                return Ok(RFindMapOutcome::ReachedGap);
+            }
+            self.state.room_linked_chunk.first_chunk().identifier()
+        };
+
+        for _ in 0..remaining {
             let Some(chunk) =
                 self.store.load_previous_chunk(linked_chunk_id, prev_chunk_id).await?
             else {
@@ -648,45 +777,8 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         // Attempt to load the last chunk.
         let linked_chunk_id = LinkedChunkId::Room(&self.state.room_id);
 
-        let mut full_linked_chunk_metadata =
-            match load_linked_chunk_metadata(&self.store, linked_chunk_id).await {
-                Ok(metas) => metas,
-                Err(err) => {
-                    error!("error when reloading a linked chunk's metadata from the store: {err}");
-
-                    // Try to clear storage for this room.
-                    self.store
-                        .handle_linked_chunk_updates(linked_chunk_id, vec![Update::Clear])
-                        .await?;
-
-                    // Restart with an empty linked chunk.
-                    None
-                }
-            };
-
-        let (last_chunk, chunk_identifier_generator) =
-            match self.store.load_last_chunk(linked_chunk_id).await {
-                Ok(pair) => pair,
-
-                Err(err) => {
-                    // If loading the last chunk failed, clear the entire linked
-                    // chunk.
-                    error!("error when reloading a linked chunk from memory: {err}");
-
-                    // The metadata no longer reflects the storage, which is
-                    // about to be cleared. Drop it, so that the order tracker
-                    // doesn't start from a stale state.
-                    full_linked_chunk_metadata = None;
-
-                    // Clear storage for this room.
-                    self.store
-                        .handle_linked_chunk_updates(linked_chunk_id, vec![Update::Clear])
-                        .await?;
-
-                    // Restart with an empty linked chunk.
-                    (None, ChunkIdentifierGenerator::new_from_scratch())
-                }
-            };
+        let (last_chunk, chunk_identifier_generator, full_linked_chunk_metadata) =
+            load_last_chunk_and_metadata(&self.store, linked_chunk_id).await?;
 
         debug!("unloading the linked chunk, and resetting it to its last chunk");
 
@@ -701,6 +793,9 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
             self.state.room_linked_chunk.reset();
             self.propagate_changes().await?;
+            // #2614: the linked chunk is live (empty) again, not an unloaded
+            // sentinel.
+            self.state.history_unloaded = false;
 
             // Reset the pagination state too: pretend we never waited for the
             // initial prev-batch token, and indicate that we're not at the
@@ -714,6 +809,9 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
             return Ok(());
         }
+        // #2614: whichever caller reloaded (rehydration, auto-shrink, a dirty
+        // reload or a clear), the last chunk is resident now.
+        self.state.history_unloaded = false;
 
         // Let pagination observers know that we may have not reached the start
         // of the timeline. This may cancel an ongoing pagination.
@@ -724,8 +822,120 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         Ok(())
     }
 
-    /// Automatically shrink the room if there are no more subscribers, as
-    /// indicated by the atomic number of active subscribers.
+    /// Drop every resident chunk, keeping the persisted linked chunk intact
+    /// (#2614). Queued store updates are flushed first; no diff is published
+    /// because there is no subscriber (see
+    /// [`RoomEventCacheState::can_unload_history`]), and the next write access
+    /// reloads the last persisted chunk before touching the linked chunk.
+    /// Returns `false` and leaves the state alone when unloading is not
+    /// allowed now.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub(in super::super::super) async fn unload_history(
+        &mut self,
+    ) -> Result<bool, EventCacheError> {
+        if !self.state.can_unload_history() {
+            return Ok(false);
+        }
+        self.propagate_changes().await?;
+        if self
+            .state
+            .room_linked_chunk
+            .shrink_to_last_reloaded_chunk(None, ChunkIdentifierGenerator::new_from_scratch(), None)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        // Nobody observes this linked chunk; the diffs describe an in-memory
+        // unload only and must never reach a later subscriber.
+        let _ = self.state.room_linked_chunk.updates_as_vector_diffs();
+        self.state
+            .pagination_status
+            .set(SharedPaginationStatus::Idle { hit_timeline_start: false });
+        self.state.history_unloaded = true;
+        self.state.unread_counts_partial = true;
+        Ok(true)
+    }
+
+    /// Unload the oldest chunks of a room that is above its memory limits, and
+    /// publish the matching diffs to its subscribers (Koushi #2713).
+    ///
+    /// The store is never modified, except to flush what is already queued. The
+    /// chunks only leave memory once the store is known to hold them.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub(super) async fn trim_history(
+        &mut self,
+        options: &RoomHistoryTrimOptions,
+    ) -> Result<RoomHistoryTrimOutcome, EventCacheError> {
+        let plan = match TrimPlan::new(&self.state.room_linked_chunk, options) {
+            Ok(plan) => plan,
+            Err(outcome) => return Ok(outcome),
+        };
+        if self.state.history_pins > 0 {
+            return Ok(RoomHistoryTrimOutcome::Refused(RoomHistoryTrimRefusal::Pinned));
+        }
+        if matches!(self.state.pagination_status.get(), SharedPaginationStatus::Paginating { .. }) {
+            return Ok(RoomHistoryTrimOutcome::Refused(RoomHistoryTrimRefusal::Paginating));
+        }
+
+        self.propagate_changes().await?;
+        let metadata =
+            self.store.load_all_chunks_metadata(LinkedChunkId::Room(&self.state.room_id)).await?;
+        if !plan.is_stored(&metadata) {
+            return Ok(RoomHistoryTrimOutcome::Refused(RoomHistoryTrimRefusal::NotStored));
+        }
+
+        // Changes that weren't published yet are not evictions.
+        self.publish_diffs(EventsOrigin::Cache);
+        self.state.room_linked_chunk.unload_chunks_before(plan.new_first_chunk)?;
+
+        // The start of the room, if it was loaded, isn't anymore, and neither
+        // are some of the events the unread counts may cover.
+        self.state
+            .pagination_status
+            .set(SharedPaginationStatus::Idle { hit_timeline_start: false });
+        self.state.unread_counts_partial = true;
+
+        // The lock is still held: the diffs can't be reordered.
+        self.publish_diffs(EventsOrigin::Evicted);
+
+        Ok(RoomHistoryTrimOutcome::Trimmed { events: plan.unloaded_events() })
+    }
+
+    fn publish_diffs(&mut self, origin: EventsOrigin) {
+        let diffs = self.state.room_linked_chunk.updates_as_vector_diffs();
+        if !diffs.is_empty() {
+            self.state.update_sender.send(
+                RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, origin }),
+                None,
+            );
+        }
+    }
+
+    /// Reload the last persisted chunk if the in-memory history was unloaded
+    /// (#2614). Called before any write access is handed out, so every
+    /// mutation of the linked chunk starts from the persisted tail exactly as
+    /// after an auto-shrink.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub(in super::super::super) async fn rehydrate_if_unloaded(
+        &mut self,
+    ) -> Result<bool, EventCacheError> {
+        if !self.state.history_unloaded {
+            return Ok(false);
+        }
+        self.shrink_to_last_reloaded_chunk().await?;
+        // The unloaded linked chunk had no subscriber, and the subscriber
+        // that may come next reads the reloaded events directly: these
+        // diffs must not be replayed to it.
+        let _ = self.state.room_linked_chunk.updates_as_vector_diffs();
+        self.state.history_unloaded = false;
+        Ok(true)
+    }
+
+    /// Automatically shrink the room if there are no active subscribers or
+    /// history pins.
     #[must_use = "Propagate `VectorDiff` updates via `RoomEventCacheUpdate`"]
     pub async fn auto_shrink_if_no_subscribers(
         &mut self,
@@ -734,9 +944,8 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
         trace!(number_of_subscribers, "received request to auto-shrink");
 
-        if number_of_subscribers == 0 {
-            // There is no more subscribers listening to this cache, we can
-            // shrink the state to its last chunk to save memory.
+        if number_of_subscribers == 0 && self.state.history_pins == 0 {
+            // No subscriber or pinned crawl needs the older resident chunks.
             //
             // In theory, between the condition (`… == 0`) and this instruction,
             // a new subscriber could be created, creating a race, except that
@@ -1148,7 +1357,11 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         self.propagate_changes().await?;
 
         // Post-process newly inserted events.
-        self.post_process_upserted_events(events.iter(), read_receipt_event.as_ref()).await?;
+        self.state.post_processing_live_sync_batch = true;
+        let post_processed =
+            self.post_process_upserted_events(events.iter(), read_receipt_event.as_ref()).await;
+        self.state.post_processing_live_sync_batch = false;
+        post_processed?;
 
         if timeline.limited && has_new_gap {
             // If there was a previous batch token for a limited timeline,
@@ -1163,17 +1376,23 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         let timeline_event_diffs = self.room_linked_chunk.updates_as_vector_diffs();
 
         let inserted_gap = if has_new_gap {
-            let chunks =
-                self.store.load_all_chunks(LinkedChunkId::Room(&self.state.room_id)).await?;
-            super::pagination::inspect_ordered_chunks(
-                &self.state.room_id,
-                self.state.gap_snapshot_id,
-                self.state.gap_topology_generation,
-                &super::pagination::order_persisted_chunks(chunks)?,
-            )
-            .gaps
-            .last()
-            .cloned()
+            match self.store.load_all_chunks(LinkedChunkId::Room(&self.state.room_id)).await {
+                Ok(chunks) => super::pagination::inspect_ordered_chunks(
+                    &self.state.room_id,
+                    self.state.gap_snapshot_id,
+                    self.state.gap_topology_generation,
+                    &super::pagination::order_persisted_chunks(chunks)?,
+                )
+                .gaps
+                .last()
+                .cloned(),
+                // The events and the gap are stored already. An older chunk
+                // that can't be read must not fail the sync response.
+                Err(err) => {
+                    error!("error when loading the chunks to describe the inserted gap: {err}");
+                    None
+                }
+            }
         } else {
             None
         };
@@ -1236,7 +1455,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             }
         }
 
-        self.update_read_receipts(receipt_event).await?;
+        self.update_read_receipts_with_batch(receipt_event, &events).await?;
 
         Ok(())
     }
@@ -1246,6 +1465,16 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     pub async fn update_read_receipts(
         &mut self,
         receipt_event: Option<&ReceiptEventContent>,
+    ) -> Result<(), EventCacheError> {
+        self.update_read_receipts_with_batch(receipt_event, &[]).await
+    }
+
+    /// [`Self::update_read_receipts`], given the events of the batch being
+    /// post-processed (Koushi #2614: needed to carry partial counts over).
+    async fn update_read_receipts_with_batch(
+        &mut self,
+        receipt_event: Option<&ReceiptEventContent>,
+        batch: &[Event],
     ) -> Result<(), EventCacheError> {
         let Some(room) = self.state.weak_room.get() else {
             debug!("can't update read receipts: client's closing");
@@ -1259,15 +1488,25 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         let event_filter =
             RoomReadReceiptEventFilter::new(&self.state, client.state_store(), &self.store).await?;
 
-        compute_unread_counts(
+        // #2614: once unloaded, the counts may cover events that are not
+        // resident; a recount without a resident receipt must not drop them.
+        let carry_over = self
+            .state
+            .unread_counts_partial
+            .then(|| if self.state.post_processing_live_sync_batch { batch } else { &[][..] });
+        let receipt_resident = compute_unread_counts_with_carry_over(
             &self.state.own_user_id,
             receipt_event,
             &self.state.room_linked_chunk,
             &event_filter,
             &mut read_receipts,
             self.state.back_pagination_queue.as_ref(),
+            carry_over,
         )
         .await;
+        if receipt_resident {
+            self.state.unread_counts_partial = false;
+        }
 
         if prev_read_receipts != read_receipts {
             // The read receipt has changed! Do a little dance to update the

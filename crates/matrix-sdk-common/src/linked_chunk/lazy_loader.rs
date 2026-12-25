@@ -212,6 +212,62 @@ fn emit_new_first_chunk_updates<const CAP: usize, Item, Gap>(
     }
 }
 
+/// Unload, from memory only, every chunk before `new_first_chunk`.
+///
+/// This is the opposite of [`insert_new_first_chunk`]: the chunks are still in
+/// the store, so the new first chunk keeps a `lazy_previous` link to the newest
+/// unloaded chunk, and the unloaded chunks can be inserted again one by one.
+///
+/// It emits one [`Update::RemoveChunk`] per unloaded chunk, oldest first. The
+/// caller must not forward them to the store.
+///
+/// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+pub fn unload_chunks_before<const CAP: usize, Item, Gap>(
+    linked_chunk: &mut LinkedChunk<CAP, Item, Gap>,
+    new_first_chunk: ChunkIdentifier,
+) -> Result<(), LazyLoaderError> {
+    if linked_chunk.links.chunk(new_first_chunk).is_none() {
+        return Err(LazyLoaderError::UnknownChunk { id: new_first_chunk });
+    }
+
+    loop {
+        let first_chunk_ptr = *linked_chunk.links.first_chunk_ptr();
+        // SAFETY: The pointer to the first chunk is convertible to a reference.
+        let first_chunk = unsafe { first_chunk_ptr.as_ref() };
+        let identifier = first_chunk.identifier;
+
+        if identifier == new_first_chunk {
+            return Ok(());
+        }
+
+        let mut next_ptr =
+            first_chunk.next.expect("`new_first_chunk` is linked after the current first chunk");
+
+        {
+            // SAFETY: `next_ptr` belongs to the linked chunk, and there is no
+            // other reference to it since we own a `&mut LinkedChunk`.
+            let next = unsafe { next_ptr.as_mut() };
+            next.previous = None;
+            next.lazy_previous = Some(identifier);
+
+            // `last` is only set when there is more than one chunk.
+            if next.next.is_none() {
+                linked_chunk.links.last = None;
+            }
+        }
+
+        *linked_chunk.links.first_chunk_mut_ptr() = next_ptr;
+
+        // SAFETY: The chunk has been unlinked from its next chunk and is not
+        // the first chunk anymore: nothing points to it. Re-box it, to drop it.
+        drop(unsafe { Box::from_raw(first_chunk_ptr.as_ptr()) });
+
+        if let Some(updates) = linked_chunk.updates.as_mut() {
+            updates.push(Update::RemoveChunk(identifier));
+        }
+    }
+}
+
 /// Replace the items with the given last chunk of items and generator.
 ///
 /// This clears all the chunks in memory before resetting to the new chunk, if
@@ -361,6 +417,9 @@ pub enum LazyLoaderError {
     #[error("chunk with id {} is too large", id.index())]
     ChunkTooLarge { id: ChunkIdentifier },
 
+    #[error("chunk with id {} is not loaded", id.index())]
+    UnknownChunk { id: ChunkIdentifier },
+
     #[doc(hidden)]
     #[error("the last chunk is missing")]
     MissingLastChunk,
@@ -376,13 +435,68 @@ pub enum LazyLoaderError {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Not;
+
     use assert_matches::assert_matches;
 
     use super::{
         super::Position, ChunkContent, ChunkIdentifier, ChunkIdentifierGenerator, LazyLoaderError,
         LinkedChunk, RawChunk, Update, from_all_chunks, from_last_chunk, insert_new_first_chunk,
-        replace_with,
+        replace_with, unload_chunks_before,
     };
+
+    /// Unloading keeps the link to the store: the linked chunk doesn't pretend
+    /// to start at its new first chunk, and the unloaded chunks can come back.
+    #[test]
+    fn test_unload_chunks_before_keeps_the_lazy_link() {
+        let mut linked_chunk = LinkedChunk::<2, char, ()>::new_with_update_history();
+        linked_chunk.push_items_back(['a', 'b', 'c', 'd']);
+        linked_chunk.push_gap_back(());
+        linked_chunk.push_items_back(['e', 'f', 'g']);
+        // [a, b] [c, d] [-] [e, f] [g]
+        let _ = linked_chunk.updates().unwrap().take();
+
+        assert_matches!(
+            unload_chunks_before(&mut linked_chunk, ChunkIdentifier::new(42)),
+            Err(LazyLoaderError::UnknownChunk { .. })
+        );
+        assert!(linked_chunk.updates().unwrap().take().is_empty());
+
+        unload_chunks_before(&mut linked_chunk, ChunkIdentifier::new(3)).unwrap();
+
+        assert_eq!(
+            linked_chunk.updates().unwrap().take(),
+            &[
+                Update::RemoveChunk(ChunkIdentifier::new(0)),
+                Update::RemoveChunk(ChunkIdentifier::new(1)),
+                Update::RemoveChunk(ChunkIdentifier::new(2)),
+            ]
+        );
+        assert_eq!(linked_chunk.items().map(|(_, item)| *item).collect::<String>(), "efg");
+        let first_chunk = linked_chunk.first_chunk();
+        assert!(first_chunk.is_definitive_head().not());
+        assert_eq!(first_chunk.lazy_previous(), Some(ChunkIdentifier::new(2)));
+
+        // The unloaded chunk comes back exactly where it was.
+        insert_new_first_chunk(
+            &mut linked_chunk,
+            RawChunk {
+                previous: Some(ChunkIdentifier::new(1)),
+                identifier: ChunkIdentifier::new(2),
+                next: Some(ChunkIdentifier::new(3)),
+                content: ChunkContent::Gap(()),
+            },
+        )
+        .unwrap();
+        assert_eq!(linked_chunk.first_chunk().lazy_previous(), Some(ChunkIdentifier::new(1)));
+
+        // Down to the last chunk, which can still grow.
+        unload_chunks_before(&mut linked_chunk, ChunkIdentifier::new(4)).unwrap();
+        assert_eq!(linked_chunk.chunks().count(), 1);
+        linked_chunk.push_items_back(['h', 'i']);
+        assert_eq!(linked_chunk.items().map(|(_, item)| *item).collect::<String>(), "ghi");
+        assert_eq!(linked_chunk.chunks().count(), 2);
+    }
 
     #[test]
     fn test_from_last_chunk_err_too_much_items() {

@@ -15,6 +15,7 @@
 // Modified for the Koushi desktop fork (cache-only search verification); see
 // docs/upstream/matrix-rust-sdk-feedback.md in the Koushi repository.
 
+mod history_trim;
 mod live_tail;
 mod local_window;
 pub mod pagination;
@@ -45,9 +46,11 @@ use ruma::{
 use tokio::sync::{Notify, RwLock, mpsc};
 use tracing::{instrument, trace, warn};
 
+pub(super) use self::local_window::{StoredNeighbour, stored_late_relations, stored_neighbour};
 use self::pagination::{RoomPagination, RoomTimelineGapDescriptor};
 pub use self::{
-    local_window::EventLocalWindow,
+    history_trim::{RoomHistoryTrimOptions, RoomHistoryTrimOutcome, RoomHistoryTrimRefusal},
+    local_window::{EventLocalWindow, StoredEnd},
     state::RoomEventCacheState,
     updates::{
         LinkedChunkUpdateSender, RoomEventCacheGenericUpdate, RoomEventCacheLinkedChunkUpdate,
@@ -253,6 +256,28 @@ impl RoomEventCache {
         Ok((events, subscriber))
     }
 
+    /// Unload the oldest events of this room from memory if it holds more than
+    /// `options` allows, whether or not it is being observed (Koushi #2713).
+    ///
+    /// The events stay in the store, and back-pagination loads them again
+    /// without any request. Subscribers receive the removals with
+    /// [`EventsOrigin::Evicted`]. It never waits for a running pagination or
+    /// gap repair: it refuses to trim instead.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub async fn trim_history(
+        &self,
+        options: &RoomHistoryTrimOptions,
+    ) -> Result<RoomHistoryTrimOutcome> {
+        // A gap repair holds this lock for as long as it uses the loaded
+        // chunks.
+        let Ok(_operation_guard) = self.inner.pagination_operation_lock.try_write() else {
+            return Ok(RoomHistoryTrimOutcome::Refused(RoomHistoryTrimRefusal::Paginating));
+        };
+
+        self.inner.state.write().await?.trim_history(options).await
+    }
+
     /// Return a [`RoomPagination`] type useful for running back-pagination
     /// queries in the current room.
     pub fn pagination(&self) -> RoomPagination {
@@ -371,6 +396,30 @@ impl RoomEventCache {
             .await
     }
 
+    /// Like [`Self::rfind_map_event_in_memory_by`], but when nothing in memory
+    /// matches it carries on through at most `max_stored_chunks` stored chunks
+    /// (up to a gap or the start of the room). The stored chunks are read
+    /// transiently and never become resident, so this works the same on a
+    /// room whose history was unloaded.
+    ///
+    /// Matrix desktop fork patch surface (Koushi #2614): not part of upstream
+    /// matrix-sdk.
+    pub async fn rfind_map_event_with_store_by<O, P>(
+        &self,
+        max_stored_chunks: usize,
+        predicate: P,
+    ) -> Result<Option<O>>
+    where
+        P: FnMut(&Event) -> Option<O>,
+    {
+        Ok(match self.rfind_map_event_until_gap_by(max_stored_chunks, predicate).await? {
+            RFindMapOutcome::Found(found) => Some(found),
+            RFindMapOutcome::ReachedGap
+            | RFindMapOutcome::ReachedStart
+            | RFindMapOutcome::ReachedLimit => None,
+        })
+    }
+
     /// Try to find an event by ID in this room.
     ///
     /// It starts by looking into loaded events before looking inside the
@@ -379,13 +428,13 @@ impl RoomEventCache {
         Ok(self.inner.state.read().await?.find_event(event_id).await?.map(|(_loc, event)| event))
     }
 
-    /// Try to find an event by ID, along with the contiguous, gap-free run of
-    /// in-memory events that contains it.
+    /// Try to find an event by ID, along with a contiguous, gap-free run of
+    /// events that contains it.
     ///
-    /// Unlike [`Self::find_event`], this looks at the events loaded in memory
-    /// only, and it returns `None` for an event that is in the storage but not
-    /// loaded, or whose run cannot be paginated from both ends (see
-    /// [`EventLocalWindow`]).
+    /// The run is the whole one that is loaded in memory, if it can be
+    /// paginated from both ends. Otherwise, it is made of the stored chunk of
+    /// the event and its neighbours (see [`EventLocalWindow`]). It returns
+    /// `None` for an event that isn't part of the known timeline of the room.
     ///
     /// This is what lets a timeline start from the events the room already
     /// holds, instead of fetching the same context from the server; the two
@@ -395,7 +444,7 @@ impl RoomEventCache {
         &self,
         event_id: &EventId,
     ) -> Result<Option<EventLocalWindow>> {
-        Ok(self.inner.state.read().await?.local_window_around(event_id))
+        self.inner.state.read().await?.local_window_around(event_id).await
     }
 
     /// Try to find an event by ID in this room, along with its related events.
@@ -1125,6 +1174,13 @@ mod tests {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+mod history_residency_tests;
+
+#[cfg(all(test, not(target_family = "wasm")))]
+// This uses the cross-process lock, so needs time support.
+mod history_trim_tests;
+
 #[cfg(all(test, not(target_family = "wasm")))] // This uses the cross-process lock, so needs time support.
 mod timed_tests {
     use std::{ops::Not, sync::Arc};
@@ -1462,7 +1518,8 @@ mod timed_tests {
                     // A gap chunk.
                     Update::NewGapChunk {
                         previous: Some(ChunkIdentifier::new(0)),
-                        // Chunk IDs aren't supposed to be ordered, so use a random value here.
+                        // Chunk IDs aren't supposed to be ordered, so use a
+                        // random value here.
                         new: ChunkIdentifier::new(42),
                         next: None,
                         gap: Gap { token: "comté".to_owned() },
@@ -1612,7 +1669,8 @@ mod timed_tests {
                     // A gap chunk.
                     Update::NewGapChunk {
                         previous: Some(ChunkIdentifier::new(0)),
-                        // Chunk IDs aren't supposed to be ordered, so use a random value here.
+                        // Chunk IDs aren't supposed to be ordered, so use a
+                        // random value here.
                         new: ChunkIdentifier::new(42),
                         next: None,
                         gap: Gap { token: "cheddar".to_owned() },
@@ -2124,8 +2182,8 @@ mod timed_tests {
         let events = room_event_cache.events().await.unwrap();
         assert_eq!(events.len(), 1);
 
-        // Shrink while loading the last chunk fails: the chunks' metadata are
-        // loaded, but the storage is then cleared.
+        // Shrink while loading the last chunk fails: a new empty chunk is
+        // stored after the existing ones, which are kept.
         event_cache_store.fail_next_last_chunk_load();
         room_event_cache
             .inner
@@ -2134,13 +2192,13 @@ mod timed_tests {
             .await
             .expect("shrinking should succeed");
 
-        // Reading the events lazily creates a new first chunk.
+        // Only the new chunk is in memory.
         assert!(room_event_cache.events().await.unwrap().is_empty());
 
         event_cache_store.stop_failing_next_last_chunk_load();
 
-        // Shrinking again must not panic: the order tracker must not have kept
-        // the metadata of the chunks that have been cleared.
+        // Shrinking again must not panic: the order tracker must know about the
+        // new chunk.
         room_event_cache
             .inner
             .state
@@ -2149,6 +2207,14 @@ mod timed_tests {
             .expect("shrinking should succeed");
 
         assert!(room_event_cache.events().await.unwrap().is_empty());
+
+        // The events are still in the store, and back-pagination finds them.
+        for (event_id, reached_start) in [(event_id!("$2"), false), (event_id!("$1"), true)] {
+            let outcome = room_event_cache.pagination().run_backwards_once(20).await.unwrap();
+            assert_eq!(outcome.events.len(), 1);
+            assert_eq!(outcome.events[0].event_id(), Some(event_id));
+            assert_eq!(outcome.reached_start, reached_start);
+        }
     }
 
     #[async_test]

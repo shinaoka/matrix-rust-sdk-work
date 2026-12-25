@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use ruma::EventId;
-use tantivy::{IndexWriter, TantivyDocument, TantivyError, Term};
+use tantivy::{IndexWriter, TantivyDocument, TantivyError, Term, index::SegmentId};
 
 use crate::{
     OpStamp,
@@ -54,6 +54,12 @@ impl SearchIndexWriter {
         commit.set_payload(payload);
         self.last_commit_opstamp = commit.commit()?;
         Ok(())
+    }
+
+    /// Merge these segments into one, and wait for it.
+    pub(crate) fn merge(mut self, segments: &[SegmentId]) -> Result<(), TantivyError> {
+        self.inner.merge(segments).wait()?;
+        self.inner.wait_merging_threads()
     }
 
     pub(crate) fn wait_merging_threads(self) -> Result<(), TantivyError> {

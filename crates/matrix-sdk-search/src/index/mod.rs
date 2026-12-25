@@ -36,7 +36,6 @@ use tantivy::{
     DateTime, Index, IndexReader, Order, ReloadPolicy, TantivyDocument,
     collector::{Count, MultiCollector, TopDocs},
     directory::error::OpenDirectoryError,
-    merge_policy::LogMergePolicy,
     query::{BooleanQuery, Occur, Query, QueryParser, TermQuery},
     schema::{Field, IndexRecordOption, Term, Value},
     tokenizer::{NgramTokenizer, TokenStream},
@@ -211,18 +210,15 @@ impl RoomIndex {
     /// Get a [`SearchIndexWriter`] for this index.
     ///
     /// Every commit creates a segment, and opening an index opens every file of
-    /// every segment, which dominates the cost of opening many room indexes.
-    /// Merge as soon as there are two segments of the same layer, so a room
-    /// index usually stays at a single segment.
+    /// every segment. The default policy merges once there are eight segments
+    /// of the same layer, which bounds both that and the rewriting: merging
+    /// after every commit writes the whole room again for each page of its
+    /// history. [`RoomIndex::merge_segments`] leaves a single one.
     fn writer(&self) -> Result<SearchIndexWriter, IndexError> {
         // Each indexing worker can flush a separate segment for the same
         // room batch. Keep small commits together to avoid decrypting and
         // merging those extra segments alongside the existing room history.
         let writer = self.index.writer_with_num_threads(1, TANTIVY_INDEX_MEMORY_BUDGET)?;
-
-        let mut merge_policy = LogMergePolicy::default();
-        merge_policy.set_min_num_segments(2);
-        writer.set_merge_policy(Box::new(merge_policy));
 
         Ok(SearchIndexWriter::new(writer, self.schema.clone()))
     }
@@ -561,13 +557,10 @@ impl RoomIndex {
     ///
     /// Prefer [`RoomIndex::bulk_execute`] for multiple operations.
     pub fn execute(&mut self, operation: RoomIndexOperation) -> Result<(), IndexError> {
-        if let Some(root) = operation.canonical_root() {
-            return self.refresh_roots(std::iter::once(root), false);
+        if self.refresh_roots(std::slice::from_ref(&operation), false)? {
+            return Ok(());
         }
         let mut writer = self.writer()?;
-        if self.append_fresh(&writer, std::slice::from_ref(&operation))? {
-            return self.commit_batch(&mut writer).map(|_| ());
-        }
         let reader = self.reader()?;
         let rollback = self.begin_batch();
         let result = match Self::execute_with_retry(
@@ -613,18 +606,10 @@ impl RoomIndex {
     /// Waits for background merge threads to prevent racing with subsequent
     /// calls.
     pub fn bulk_execute(&mut self, operations: Vec<RoomIndexOperation>) -> Result<(), IndexError> {
-        if !operations.is_empty() && operations.iter().all(|op| op.canonical_root().is_some()) {
-            return self.refresh_roots(
-                operations.iter().filter_map(RoomIndexOperation::canonical_root),
-                true,
-            );
-        }
-        let mut writer = self.writer()?;
-        if self.append_fresh(&writer, &operations)? {
-            self.commit_batch(&mut writer)?;
-            writer.wait_merging_threads()?;
+        if self.refresh_roots(&operations, true)? {
             return Ok(());
         }
+        let mut writer = self.writer()?;
         let reader = self.reader()?;
         let rollback = self.begin_batch();
         let mut operations = operations.into_iter();
@@ -854,7 +839,7 @@ mod tests {
     }
 
     #[test]
-    fn test_commits_are_merged_into_a_single_segment() {
+    fn test_commits_are_merged_every_few_segments() {
         let tmpdir = tempfile::tempdir().unwrap();
         let mut index = RoomIndexBuilder::new_on_disk(tmpdir.path().to_path_buf(), room_id!("!r"))
             .unencrypted()
@@ -874,6 +859,8 @@ mod tests {
                 .unwrap();
         }
 
+        assert!(index.index.searchable_segment_ids().unwrap().len() < 8);
+        index.merge_segments().unwrap();
         assert_eq!(index.index.searchable_segment_ids().unwrap().len(), 1);
         assert_eq!(index.search("body", 100, None).unwrap().events.len(), 10);
     }
