@@ -497,6 +497,9 @@ impl ClientInner {
         well_known_lookup_disabled: bool,
         enable_automatic_back_pagination: bool,
         enable_event_cache: bool,
+        #[cfg(feature = "experimental-search")] live_search_batching: Option<
+            crate::event_cache::LiveSearchBatching,
+        >,
         send_queue: Arc<SendQueueData>,
         #[cfg(feature = "e2e-encryption")] encryption_settings: EncryptionSettings,
         #[cfg(feature = "e2e-encryption")] enable_share_history_on_invite: bool,
@@ -572,6 +575,8 @@ impl ClientInner {
                     &client,
                     client.base_client.event_cache_store().clone(),
                     enable_automatic_back_pagination,
+                    #[cfg(feature = "experimental-search")]
+                    live_search_batching,
                 )
             })
         }));
@@ -4205,6 +4210,8 @@ impl Client {
                 false,
                 // We don't need the `EventCache` in a notification client.
                 false,
+                #[cfg(feature = "experimental-search")]
+                None,
                 self.inner.send_queue_data.clone(),
                 #[cfg(feature = "e2e-encryption")]
                 self.inner.e2ee.encryption_settings,

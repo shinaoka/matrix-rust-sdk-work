@@ -298,6 +298,7 @@ impl EventCacheDropHandles {
                 tasks::search_indexing_task(
                     event_cache_inner.client.clone(),
                     search_index_receiver,
+                    event_cache_inner.live_search_batching,
                 ),
             )
             .abort_on_drop();
@@ -455,12 +456,23 @@ pub struct EventCacheMemoryDiagnostics {
     pub history_rehydrations: u64,
 }
 
+/// How long the search worker coalesces newly received room messages.
+#[cfg(feature = "experimental-search")]
+#[derive(Clone, Copy, Debug)]
+pub struct LiveSearchBatching {
+    /// Delay from the first waiting message for an ordinary room.
+    pub normal: std::time::Duration,
+    /// Delay from the first waiting message for a low-priority room.
+    pub low_priority: std::time::Duration,
+}
+
 impl EventCache {
     /// Create a new [`EventCache`] for the given client.
     pub(crate) fn new(
         client: &Arc<ClientInner>,
         event_cache_store: EventCacheStoreLock,
         enable_automatic_back_pagination: bool,
+        #[cfg(feature = "experimental-search")] live_search_batching: Option<LiveSearchBatching>,
     ) -> Self {
         let (generic_update_sender, _) = channel(128);
         #[cfg(feature = "experimental-search")]
@@ -469,6 +481,10 @@ impl EventCache {
             #[cfg(feature = "experimental-search")]
             search_index_sender,
         );
+
+        #[cfg(feature = "experimental-search")]
+        let linked_chunk_update_sender =
+            linked_chunk_update_sender.with_deferred_search(live_search_batching.is_some());
 
         let weak_client = WeakClient::from_inner(client);
         let client =
@@ -487,6 +503,8 @@ impl EventCache {
             state: StateLock::new(event_cache_store),
             by_room: Default::default(),
             auto_shrink_sender,
+            #[cfg(feature = "experimental-search")]
+            live_search_batching,
             generic_update_sender,
             linked_chunk_update_sender,
             #[cfg(feature = "e2e-encryption")]
@@ -517,6 +535,12 @@ impl EventCache {
     /// Get a writable handle to the global configuration of the [`EventCache`].
     pub fn config_mut(&self) -> RwLockWriteGuard<'_, EventCacheConfig> {
         self.inner.config.write().unwrap()
+    }
+
+    /// Durations for the live search queue, if batching is configured.
+    #[cfg(feature = "experimental-search")]
+    pub fn live_search_batching(&self) -> Option<LiveSearchBatching> {
+        self.inner.live_search_batching
     }
 
     /// Initialise `Redecryptor`, aka R2D2.
@@ -865,6 +889,8 @@ struct EventCacheInner {
 
     /// Global configuration for the event cache.
     config: StdRwLock<EventCacheConfig>,
+    #[cfg(feature = "experimental-search")]
+    live_search_batching: Option<LiveSearchBatching>,
 
     /// Lock around the state of the Event Cache, containing all the cache
     /// states.

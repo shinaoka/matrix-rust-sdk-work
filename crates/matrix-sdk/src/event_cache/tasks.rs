@@ -458,40 +458,118 @@ pub(super) async fn search_indexing_task(
         ruma::OwnedRoomId,
         Vec<matrix_sdk_base::event_cache::Event>,
     )>,
+    batching: Option<super::LiveSearchBatching>,
 ) {
-    while let Some((room_id, events)) = search_index_receiver.recv().await {
-        let Some(client) = client.get() else {
-            trace!("Client is shutting down, exiting search task");
-            return;
-        };
+    use std::time::Duration;
 
-        let Some(event_cache) = client.event_cache() else {
-            error!("EventCache must be enabled since this task runs");
-            return;
-        };
-
-        let maybe_room_cache = event_cache.room(&room_id).await;
-
-        let Ok((room_cache, _drop_handles)) = maybe_room_cache else {
-            warn!(for_room = %room_id, "Failed to get RoomEventCache: {maybe_room_cache:?}");
-            continue;
-        };
-
-        let maybe_room = client.get_room(&room_id);
-
-        let Some(room) = maybe_room else {
-            warn!(get_room = %room_id, "Failed to get room while indexing: {maybe_room:?}");
-            continue;
-        };
-
-        let redaction_rules = room.clone_info().room_version_rules_or_default().redaction;
-
-        if let Err(err) = client
-            .search_index()
-            .bulk_handle_timeline_event(events.into_iter(), &room_cache, &room_id, &redaction_rules)
-            .await
-        {
-            error!("Failed to handle events for indexing: {err}")
+    // The existing account worker also owns the drain. No writer runs ahead
+    // of an edit/redaction already being processed on this task.
+    let mut timer = batching.map(|policy| {
+        let step = (policy.normal.min(policy.low_priority) / 4)
+            .clamp(Duration::from_millis(100), Duration::from_secs(30));
+        let mut timer = tokio::time::interval(step);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        timer
+    });
+    loop {
+        tokio::select! {
+            batch = search_index_receiver.recv() => {
+                let Some((room_id, events)) = batch else { return };
+                let Some(client) = client.get() else { return };
+                index_live_events(&client, &room_id, events).await;
+            }
+            _ = async { timer.as_mut().expect("timer enabled").tick().await }, if timer.is_some() => {
+                let Some(client) = client.get() else { return };
+                let policy = batching.expect("timer has a policy");
+                if drain_due_search_rooms(&client, policy, &mut search_index_receiver).await.is_err() {
+                    warn!("Deferred search queue was unavailable; will retry");
+                }
+            }
         }
     }
+}
+
+#[cfg(feature = "experimental-search")]
+async fn index_live_events(
+    client: &crate::Client,
+    room_id: &RoomId,
+    events: Vec<matrix_sdk_base::event_cache::Event>,
+) -> bool {
+    if events.is_empty() {
+        return true;
+    }
+    let Some(event_cache) = client.event_cache() else { return false };
+    let Some(room) = client.get_room(room_id) else { return false };
+    let Ok((room_cache, _drop_handles)) = event_cache.room(room_id).await else {
+        return false;
+    };
+    let redaction_rules = room.clone_info().room_version_rules_or_default().redaction;
+    if client
+        .search_index()
+        .bulk_handle_timeline_event(events.into_iter(), &room_cache, room_id, &redaction_rules)
+        .await
+        .is_err()
+    {
+        warn!("Failed to commit a live search batch");
+        return false;
+    }
+    true
+}
+
+#[cfg(feature = "experimental-search")]
+async fn drain_due_search_rooms(
+    client: &crate::Client,
+    policy: super::LiveSearchBatching,
+    immediate: &mut mpsc::UnboundedReceiver<(
+        ruma::OwnedRoomId,
+        Vec<matrix_sdk_base::event_cache::Event>,
+    )>,
+) -> super::Result<()> {
+    use matrix_sdk_base::event_cache::store::EventCacheStoreLockState;
+
+    const MAX_EVENTS_PER_COMMIT: usize = 512;
+
+    let store_lock = client.event_cache_store();
+    let rooms = {
+        let (EventCacheStoreLockState::Clean(store) | EventCacheStoreLockState::Dirty(store)) =
+            store_lock.lock().await?;
+        store.deferred_search_rooms().await?
+    };
+    let now = u64::from(ruma::MilliSecondsSinceUnixEpoch::now().get());
+    for pending in rooms {
+        let Some(room) = client.get_room(&pending.room_id) else { continue };
+        if room.state() != crate::RoomState::Joined {
+            continue;
+        }
+        let delay = if room.is_low_priority() { policy.low_priority } else { policy.normal };
+        if u128::from(now.saturating_sub(pending.first_pending_ms)) < delay.as_millis() {
+            continue;
+        }
+        loop {
+            // Let corrections and late decryptions progress during a busy
+            // room's drain. The durable cutoff keeps new arrivals for their
+            // own window.
+            if let Ok((room_id, events)) = immediate.try_recv() {
+                index_live_events(client, &room_id, events).await;
+            }
+            let page = {
+                let (EventCacheStoreLockState::Clean(store)
+                | EventCacheStoreLockState::Dirty(store)) = store_lock.lock().await?;
+                store
+                    .deferred_search_page(&pending.room_id, pending.through, MAX_EVENTS_PER_COMMIT)
+                    .await?
+            };
+            let Some(page) = page else { break };
+            if !index_live_events(client, &pending.room_id, page.events).await {
+                break;
+            }
+            let (EventCacheStoreLockState::Clean(store) | EventCacheStoreLockState::Dirty(store)) =
+                store_lock.lock().await?;
+            store.acknowledge_deferred_search(&pending.room_id, page.through).await?;
+            if page.through == pending.through {
+                break;
+            }
+        }
+    }
+    Ok(())
 }

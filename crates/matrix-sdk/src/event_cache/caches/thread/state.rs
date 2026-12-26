@@ -266,8 +266,14 @@ impl ThreadEventCacheState {
         let linked_chunk_id =
             OwnedLinkedChunkId::Thread(self.room_id.clone(), self.thread_id.clone());
 
-        send_updates_to_store(store, linked_chunk_id, &self.linked_chunk_update_sender, updates)
-            .await
+        send_updates_to_store(
+            store,
+            linked_chunk_id,
+            &self.linked_chunk_update_sender,
+            updates,
+            false,
+        )
+        .await
     }
 }
 

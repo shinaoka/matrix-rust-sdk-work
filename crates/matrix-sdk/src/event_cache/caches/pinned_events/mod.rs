@@ -415,6 +415,7 @@ impl<'a> StateLockWriteGuard<'a, PinnedEventsCacheState> {
             linked_chunk_id,
             &self.state.linked_chunk_update_sender,
             updates,
+            false,
         )
         .await
     }
