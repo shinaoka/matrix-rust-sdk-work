@@ -1363,7 +1363,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             &events,
         );
 
-        // Update the store and record the live search work in the same transaction.
+        // Save the events and their pending search work in one transaction.
         self.propagate_live_changes().await?;
 
         // Post-process newly inserted events.
