@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use matrix_sdk_base::{
     deserialized_responses::{AmbiguityChange, ThreadSummary},
@@ -129,6 +129,7 @@ impl RoomEventCacheLinkedChunkUpdate {
 pub struct LinkedChunkUpdateSender {
     sender: Sender<RoomEventCacheLinkedChunkUpdate>,
 
+    defer_search: bool,
     #[cfg(feature = "experimental-search")]
     search_index_sender: tokio::sync::mpsc::UnboundedSender<(OwnedRoomId, Vec<Event>)>,
 }
@@ -142,17 +143,41 @@ impl LinkedChunkUpdateSender {
     ) -> Self {
         Self {
             sender: Sender::new(128),
+            defer_search: false,
             #[cfg(feature = "experimental-search")]
             search_index_sender,
         }
     }
 
+    #[cfg(feature = "experimental-search")]
+    pub(crate) fn with_deferred_search(mut self, enabled: bool) -> Self {
+        self.defer_search = enabled;
+        self
+    }
+
+    pub(crate) fn defers_search(&self) -> bool {
+        self.defer_search
+    }
+
     /// Send an update to all the observers.
     pub fn send(&self, update: RoomEventCacheLinkedChunkUpdate) {
+        self.send_persisted(update, &HashSet::new());
+    }
+
+    pub(crate) fn send_persisted(
+        &self,
+        update: RoomEventCacheLinkedChunkUpdate,
+        deferred: &HashSet<OwnedEventId>,
+    ) {
         #[cfg(feature = "experimental-search")]
         if let OwnedLinkedChunkId::Room(room_id) = &update.linked_chunk_id {
-            self.send_to_search_index(room_id.clone(), update.clone().events().collect());
+            let immediate = update.clone().events().filter(|event| {
+                event.event_id().as_ref().is_none_or(|id| !deferred.contains::<ruma::EventId>(id))
+            });
+            self.send_to_search_index(room_id.clone(), immediate.collect());
         }
+        #[cfg(not(feature = "experimental-search"))]
+        let _ = deferred;
 
         let _ = self.sender.send(update);
     }

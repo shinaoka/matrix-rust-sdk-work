@@ -142,6 +142,8 @@ pub struct ClientBuilder {
     threading_support: ThreadingSupport,
     #[cfg(feature = "experimental-search")]
     search_index_store_kind: SearchIndexStoreKind,
+    #[cfg(feature = "experimental-search")]
+    live_search_batching: Option<crate::event_cache::LiveSearchBatching>,
     #[cfg(feature = "experimental-x509-identity-verification")]
     x509_signer: Option<Arc<dyn RawX509Signer>>,
     #[cfg(feature = "experimental-x509-identity-verification")]
@@ -187,6 +189,8 @@ impl ClientBuilder {
             threading_support: ThreadingSupport::Disabled,
             #[cfg(feature = "experimental-search")]
             search_index_store_kind: SearchIndexStoreKind::InMemory,
+            #[cfg(feature = "experimental-search")]
+            live_search_batching: None,
             #[cfg(feature = "experimental-x509-identity-verification")]
             x509_signer: None,
             #[cfg(feature = "experimental-x509-identity-verification")]
@@ -644,6 +648,16 @@ impl ClientBuilder {
         self
     }
 
+    /// Configure durable coalescing of new room messages on supported stores.
+    #[cfg(feature = "experimental-search")]
+    pub fn with_live_search_batching(
+        mut self,
+        batching: Option<crate::event_cache::LiveSearchBatching>,
+    ) -> Self {
+        self.live_search_batching = batching;
+        self
+    }
+
     /// The signer we will use to sign master signing keys and outgoing secret
     /// requests.
     #[cfg(feature = "experimental-x509-identity-verification")]
@@ -793,6 +807,8 @@ impl ClientBuilder {
             self.well_known_lookup_disabled,
             self.enable_automatic_back_pagination,
             self.enable_event_cache,
+            #[cfg(feature = "experimental-search")]
+            self.live_search_batching,
             send_queue,
             #[cfg(feature = "e2e-encryption")]
             self.encryption_settings,

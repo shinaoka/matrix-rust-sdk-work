@@ -1192,7 +1192,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         &mut self,
         events: Vec<Event>,
     ) -> Result<(), EventCacheError> {
-        self.propagate_changes().await?;
+        self.propagate_live_changes().await?;
         if let Err(error) = self.post_process_upserted_events(events.iter(), None).await {
             error!(?error, "post-processing a committed live-tail refresh failed");
         }
@@ -1203,10 +1203,18 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     /// Write everything the linked chunk has queued, preceded by the staged
     /// store-only removals, in a single store transaction.
     pub(super) async fn propagate_changes(&mut self) -> Result<(), EventCacheError> {
+        self.propagate_changes_with_origin(false).await
+    }
+
+    async fn propagate_live_changes(&mut self) -> Result<(), EventCacheError> {
+        self.propagate_changes_with_origin(true).await
+    }
+
+    async fn propagate_changes_with_origin(&mut self, live: bool) -> Result<(), EventCacheError> {
         let mut updates = std::mem::take(&mut self.state.pending_store_only_updates);
         updates.extend(self.state.room_linked_chunk.store_updates().take());
 
-        self.send_updates_to_store(updates).await
+        self.send_updates_to_store(updates, live).await
     }
 
     /// Apply some updates that are effective only on the store itself.
@@ -1219,12 +1227,13 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         updates: Vec<Update<Event, Gap>>,
     ) -> Result<(), EventCacheError> {
         self.state.room_linked_chunk.order_tracker.map_updates(&updates);
-        self.send_updates_to_store(updates).await
+        self.send_updates_to_store(updates, false).await
     }
 
     async fn send_updates_to_store(
         &mut self,
         updates: Vec<Update<Event, Gap>>,
+        live: bool,
     ) -> Result<(), EventCacheError> {
         let linked_chunk_id = OwnedLinkedChunkId::Room(self.state.room_id.clone());
         let changes_gap_topology = updates.iter().any(|update| {
@@ -1236,6 +1245,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             linked_chunk_id,
             &self.state.linked_chunk_update_sender,
             updates,
+            live,
         )
         .await?;
 
@@ -1353,8 +1363,8 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             &events,
         );
 
-        // Update the store.
-        self.propagate_changes().await?;
+        // Save the events and their pending search work in one transaction.
+        self.propagate_live_changes().await?;
 
         // Post-process newly inserted events.
         self.state.post_processing_live_sync_batch = true;

@@ -23,7 +23,7 @@ use matrix_sdk_common::{
         Position, RawChunk, Update,
     },
 };
-use ruma::{EventId, OwnedEventId, RoomId, events::relation::RelationType};
+use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, events::relation::RelationType};
 
 use super::{
     super::{Event, Gap, thread::ThreadInfo},
@@ -34,6 +34,40 @@ use super::{
 /// an `EventCacheStore` implementation.
 // TODO: move back?
 pub const DEFAULT_CHUNK_CAPACITY: usize = 128;
+
+/// A durable search queue snapshot for one room.
+pub struct DeferredSearchRoom {
+    /// The room whose live messages are waiting.
+    pub room_id: OwnedRoomId,
+    /// Wall time of the first waiting message, in epoch milliseconds.
+    pub first_pending_ms: u64,
+    /// Upper sequence number included in this drain.
+    pub through: i64,
+}
+
+/// A bounded page of a room's pending search updates.
+pub struct DeferredSearchPage {
+    /// Current versions still present in the event cache.
+    pub events: Vec<Event>,
+    /// Last sequence considered, including rows whose event was removed.
+    pub through: i64,
+}
+
+impl fmt::Debug for DeferredSearchRoom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeferredSearchRoom")
+            .field("first_pending_ms", &self.first_pending_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for DeferredSearchPage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeferredSearchPage")
+            .field("event_count", &self.events.len())
+            .finish_non_exhaustive()
+    }
+}
 
 /// An abstract trait that can be used to implement different store backends for
 /// the event cache of the SDK.
@@ -59,6 +93,56 @@ pub trait EventCacheStore: AsyncTraitDeps {
         linked_chunk_id: LinkedChunkId<'_>,
         updates: Vec<Update<Event, Gap>>,
     ) -> Result<(), Self::Error>;
+
+    /// Whether this store can atomically track pending search events.
+    fn supports_deferred_search(&self) -> bool {
+        false
+    }
+
+    /// Persist a live update and record its deferred search IDs in one
+    /// transaction. The caller only supplies IDs for stores supporting
+    /// deferred search.
+    async fn persist_deferred_search(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        updates: Vec<Update<Event, Gap>>,
+        _deferred: Vec<OwnedEventId>,
+    ) -> Result<(), Self::Error> {
+        self.handle_linked_chunk_updates(linked_chunk_id, updates).await
+    }
+
+    /// Read the room deadlines and upper sequences without loading events.
+    async fn deferred_search_rooms(&self) -> Result<Vec<DeferredSearchRoom>, Self::Error> {
+        Ok(Vec::new())
+    }
+
+    /// Load one bounded page of a previous queue snapshot.
+    async fn deferred_search_page(
+        &self,
+        _room: &RoomId,
+        _through: i64,
+        _limit: usize,
+    ) -> Result<Option<DeferredSearchPage>, Self::Error> {
+        Ok(None)
+    }
+
+    /// Clear only the sequence prefix acknowledged by the search writer.
+    async fn acknowledge_deferred_search(
+        &self,
+        _room: &RoomId,
+        _through: i64,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Return which of these event IDs still belong to the deferred queue.
+    async fn pending_search_ids(
+        &self,
+        _room: &RoomId,
+        _events: Vec<OwnedEventId>,
+    ) -> Result<Vec<OwnedEventId>, Self::Error> {
+        Ok(Vec::new())
+    }
 
     /// Return all the raw components of a linked chunk, so the caller may
     /// reconstruct the linked chunk later.
@@ -295,6 +379,48 @@ impl<T: EventCacheStore> EventCacheStore for EraseEventCacheStoreError<T> {
         updates: Vec<Update<Event, Gap>>,
     ) -> Result<(), Self::Error> {
         self.0.handle_linked_chunk_updates(linked_chunk_id, updates).await.map_err(Into::into)
+    }
+
+    fn supports_deferred_search(&self) -> bool {
+        self.0.supports_deferred_search()
+    }
+
+    async fn persist_deferred_search(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        updates: Vec<Update<Event, Gap>>,
+        deferred: Vec<OwnedEventId>,
+    ) -> Result<(), Self::Error> {
+        self.0.persist_deferred_search(linked_chunk_id, updates, deferred).await.map_err(Into::into)
+    }
+
+    async fn deferred_search_rooms(&self) -> Result<Vec<DeferredSearchRoom>, Self::Error> {
+        self.0.deferred_search_rooms().await.map_err(Into::into)
+    }
+
+    async fn deferred_search_page(
+        &self,
+        room: &RoomId,
+        through: i64,
+        limit: usize,
+    ) -> Result<Option<DeferredSearchPage>, Self::Error> {
+        self.0.deferred_search_page(room, through, limit).await.map_err(Into::into)
+    }
+
+    async fn acknowledge_deferred_search(
+        &self,
+        room: &RoomId,
+        through: i64,
+    ) -> Result<(), Self::Error> {
+        self.0.acknowledge_deferred_search(room, through).await.map_err(Into::into)
+    }
+
+    async fn pending_search_ids(
+        &self,
+        room: &RoomId,
+        events: Vec<OwnedEventId>,
+    ) -> Result<Vec<OwnedEventId>, Self::Error> {
+        self.0.pending_search_ids(room, events).await.map_err(Into::into)
     }
 
     async fn load_all_chunks(

@@ -30,7 +30,10 @@ use matrix_sdk_base::{
     deserialized_responses::TimelineEvent,
     event_cache::{
         Event, Gap,
-        store::{EventCacheStore, PersistedChunkTopology, extract_event_relation},
+        store::{
+            DeferredSearchPage, DeferredSearchRoom, EventCacheStore, PersistedChunkTopology,
+            extract_event_relation,
+        },
         thread::ThreadInfo,
     },
     linked_chunk::{
@@ -908,6 +911,16 @@ async fn run_migrations(conn: &SqliteAsyncConn, version: u8) -> Result<()> {
         .await?;
     }
 
+    if version < 23 {
+        conn.with_immediate_transaction(|txn| {
+            txn.execute_batch(include_str!(
+                "../migrations/event_cache_store/023_deferred_search.sql"
+            ))?;
+            txn.set_db_version(23)
+        })
+        .await?;
+    }
+
     Ok(())
 }
 
@@ -966,6 +979,19 @@ impl EventCacheStore for SqliteEventCacheStore {
         linked_chunk_id: LinkedChunkId<'_>,
         updates: Vec<Update<Event, Gap>>,
     ) -> Result<(), Self::Error> {
+        self.persist_deferred_search(linked_chunk_id, updates, Vec::new()).await
+    }
+
+    fn supports_deferred_search(&self) -> bool {
+        true
+    }
+
+    async fn persist_deferred_search(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        updates: Vec<Update<Event, Gap>>,
+        deferred: Vec<OwnedEventId>,
+    ) -> Result<(), Self::Error> {
         let _timer = timer!("method");
 
         let hashed_linked_chunk_id =
@@ -974,9 +1000,37 @@ impl EventCacheStore for SqliteEventCacheStore {
             self.encryption.encode_room_id(keys::EVENTS, linked_chunk_id.room_id());
         let encryption = self.encryption.clone();
 
+        let deferred_room = if deferred.is_empty() {
+            None
+        } else {
+            Some(encryption.encode_value(linked_chunk_id.room_id().as_str().to_owned())?)
+        };
+
         // Use a single transaction throughout this function, so that either all
         // updates work, or none is taken into account.
         self.write().await?.with_immediate_transaction::<_, Self::Error, _>(move |txn| {
+            if let Some(room) = deferred_room {
+                let queued_ms: u64 = MilliSecondsSinceUnixEpoch::now().get().into();
+                txn.execute(
+                    "INSERT OR IGNORE INTO deferred_search_rooms (room_key, room_id) VALUES (?1, ?2)",
+                    (&hashed_room_id, room),
+                )?;
+
+                // Redelivery can carry stronger bundled edit evidence for
+                // this ID. Give it a new sequence so an in-flight drain
+                // cannot acknowledge it, while keeping the original deadline.
+                let mut statement = txn.prepare_cached(
+                    "INSERT OR REPLACE INTO deferred_search (room_key, event_id, queued_ms)
+                     VALUES (?1, ?2, COALESCE(
+                        (SELECT queued_ms FROM deferred_search WHERE room_key = ?1 AND event_id = ?2),
+                        ?3
+                     ))",
+                )?;
+                for id in deferred {
+                    let event_key = encryption.encode_event_id(keys::EVENTS, &id);
+                    statement.execute((&hashed_room_id, event_key, queued_ms))?;
+                }
+            }
             for update in updates {
                 match update {
                     Update::NewItemsChunk { previous, new, next } => {
@@ -1355,6 +1409,120 @@ impl EventCacheStore for SqliteEventCacheStore {
         .await?;
 
         Ok(())
+    }
+
+    async fn deferred_search_rooms(&self) -> Result<Vec<DeferredSearchRoom>, Self::Error> {
+        let encryption = self.encryption.clone();
+        self.read()
+            .await?
+            .with_transaction(move |txn| -> Result<_> {
+                let mut statement = txn.prepare_cached(
+                    "SELECT rooms.room_id,
+                        (SELECT MIN(queued_ms) FROM deferred_search WHERE room_key = rooms.room_key),
+                        (SELECT MAX(sequence) FROM deferred_search WHERE room_key = rooms.room_key)
+                     FROM deferred_search_rooms AS rooms",
+                )?;
+                let mut rows = statement.query([])?;
+                let mut rooms = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let encoded: Vec<u8> = row.get(0)?;
+                    let decoded = encryption.decode_value(&encoded)?;
+                    rooms.push(DeferredSearchRoom {
+                        room_id: RoomId::parse(std::str::from_utf8(&decoded)?)?,
+                        first_pending_ms: row.get(1)?,
+                        through: row.get(2)?,
+                    });
+                }
+                Ok(rooms)
+            })
+            .await
+    }
+
+    async fn deferred_search_page(
+        &self,
+        room: &RoomId,
+        through: i64,
+        limit: usize,
+    ) -> Result<Option<DeferredSearchPage>, Self::Error> {
+        let room_key = self.encryption.encode_room_id(keys::EVENTS, room);
+        let encryption = self.encryption.clone();
+        self.read()
+            .await?
+            .with_transaction(move |txn| -> Result<_> {
+                let mut statement = txn.prepare_cached(
+                    "SELECT pending.sequence, events.content
+                     FROM deferred_search AS pending
+                     LEFT JOIN events
+                       ON events.room_id = pending.room_key AND events.event_id = pending.event_id
+                     WHERE pending.room_key = ?1 AND pending.sequence <= ?2
+                     ORDER BY pending.sequence
+                     LIMIT ?3",
+                )?;
+                let mut rows = statement.query((room_key, through, limit))?;
+                let mut page = None;
+                while let Some(row) = rows.next()? {
+                    let page = page.get_or_insert_with(|| DeferredSearchPage {
+                        events: Vec::new(),
+                        through: 0,
+                    });
+                    page.through = row.get(0)?;
+                    if let Some(content) = row.get::<_, Option<Vec<u8>>>(1)? {
+                        page.events.push(encryption.decode_event(&content)?);
+                    }
+                }
+                Ok(page)
+            })
+            .await
+    }
+
+    async fn acknowledge_deferred_search(
+        &self,
+        room: &RoomId,
+        through: i64,
+    ) -> Result<(), Self::Error> {
+        let room_key = self.encryption.encode_room_id(keys::EVENTS, room);
+        self.write()
+            .await?
+            .with_immediate_transaction(move |txn| {
+                txn.execute(
+                    "DELETE FROM deferred_search WHERE room_key = ?1 AND sequence <= ?2",
+                    (&room_key, through),
+                )?;
+                txn.execute(
+                    "DELETE FROM deferred_search_rooms
+                     WHERE room_key = ?1 AND NOT EXISTS (
+                         SELECT 1 FROM deferred_search WHERE room_key = ?1
+                     )",
+                    (room_key,),
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    async fn pending_search_ids(
+        &self,
+        room: &RoomId,
+        events: Vec<OwnedEventId>,
+    ) -> Result<Vec<OwnedEventId>, Self::Error> {
+        let encryption = self.encryption.clone();
+        let room_key = encryption.encode_room_id(keys::EVENTS, room);
+        self.read()
+            .await?
+            .with_transaction(move |txn| -> Result<_> {
+                let mut statement = txn.prepare_cached(
+                    "SELECT 1 FROM deferred_search WHERE room_key = ?1 AND event_id = ?2",
+                )?;
+                let mut waiting = Vec::new();
+                for id in events {
+                    let event_key = encryption.encode_event_id(keys::EVENTS, &id);
+                    if statement.exists((&room_key, event_key))? {
+                        waiting.push(id);
+                    }
+                }
+                Ok(waiting)
+            })
+            .await
     }
 
     #[instrument(skip(self))]
@@ -1790,6 +1958,7 @@ impl EventCacheStore for SqliteEventCacheStore {
                         // Also clear all the events' contents, and let
                         // cascading do its job.
                         txn.execute("DELETE FROM events", ())?;
+                        txn.execute("DELETE FROM deferred_search_rooms", ())?;
 
                         Ok(())
                     })
@@ -1834,8 +2003,9 @@ impl EventCacheStore for SqliteEventCacheStore {
                         // Also clear all the events' contents.
                         txn.execute(
                             "DELETE FROM events WHERE room_id = ?",
-                            (encoded_room_id,),
+                            (&encoded_room_id,),
                         )?;
+                        txn.execute("DELETE FROM deferred_search_rooms WHERE room_key = ?1", (&encoded_room_id,))?;
 
                         Ok(())
                     })

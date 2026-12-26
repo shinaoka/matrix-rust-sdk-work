@@ -47,7 +47,10 @@ pub use self::{
 };
 pub use self::{
     memory_store::MemoryStore,
-    traits::{DEFAULT_CHUNK_CAPACITY, DynEventCacheStore, EventCacheStore, IntoEventCacheStore},
+    traits::{
+        DEFAULT_CHUNK_CAPACITY, DeferredSearchPage, DeferredSearchRoom, DynEventCacheStore,
+        EventCacheStore, IntoEventCacheStore,
+    },
 };
 use super::{Event, Gap};
 

@@ -236,6 +236,7 @@ pub(super) async fn send_updates_to_store(
     linked_chunk_id: OwnedLinkedChunkId,
     linked_chunk_update_sender: &LinkedChunkUpdateSender,
     mut updates: Vec<Update<Event, Gap>>,
+    live: bool,
 ) -> Result<()> {
     if updates.is_empty() {
         return Ok(());
@@ -270,6 +271,31 @@ pub(super) async fn send_updates_to_store(
     // The store cross-process locking involves an actual mutex, which ensures
     // that storing updates happens in the expected order.
 
+    let mut pending = Vec::new();
+    let mut suppressed = HashSet::new();
+    if let OwnedLinkedChunkId::Room(room_id) = &linked_chunk_id
+        && linked_chunk_update_sender.defers_search()
+        && store.supports_deferred_search()
+    {
+        let candidates: HashSet<_> = updates
+            .iter()
+            .filter_map(|update| match update {
+                Update::PushItems { items, .. } => Some(items),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(deferred_room_message)
+            .collect();
+        if live {
+            pending.extend(candidates.iter().cloned());
+            suppressed = candidates;
+        } else if !candidates.is_empty() {
+            // Pagination can reinsert an overlap with the previously synced
+            // live tail. It must not publish this overlap before its deadline.
+            pending = store.pending_search_ids(room_id, candidates.into_iter().collect()).await?;
+            suppressed.extend(pending.iter().cloned());
+        }
+    }
     let store = store.clone();
     let cloned_updates = updates.clone();
     let cloned_linked_chunk_id = linked_chunk_id.clone();
@@ -277,7 +303,9 @@ pub(super) async fn send_updates_to_store(
     spawn(async move {
         trace!(updates = ?cloned_updates, "sending linked chunk updates to the store");
 
-        store.handle_linked_chunk_updates(cloned_linked_chunk_id.as_ref(), cloned_updates).await?;
+        store
+            .persist_deferred_search(cloned_linked_chunk_id.as_ref(), cloned_updates, pending)
+            .await?;
         trace!("linked chunk updates applied");
 
         Result::Ok(())
@@ -286,9 +314,51 @@ pub(super) async fn send_updates_to_store(
     .expect("joining failed")?;
 
     // Forward that the store got updated to observers.
-    linked_chunk_update_sender.send(RoomEventCacheLinkedChunkUpdate { linked_chunk_id, updates });
+    linked_chunk_update_sender
+        .send_persisted(RoomEventCacheLinkedChunkUpdate { linked_chunk_id, updates }, &suppressed);
 
     Ok(())
+}
+
+/// Recognize searchable, unredacted roots, including thread replies. Edits
+/// and redactions have to correct already published content without waiting.
+fn deferred_room_message(event: &Event) -> Option<ruma::OwnedEventId> {
+    use ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent, room::message::Relation};
+
+    if event.kind.is_utd()
+        || !matches!(
+            event.kind.event_type().as_deref(),
+            Some("m.room.message" | "m.sticker" | "m.poll.start" | "org.matrix.msc3381.poll.start")
+        )
+    {
+        return None;
+    }
+
+    let AnySyncTimelineEvent::MessageLike(message) = event.raw().deserialize().ok()? else {
+        return None;
+    };
+    match message {
+        AnySyncMessageLikeEvent::RoomMessage(message) => {
+            let message = message.as_original()?;
+            (!matches!(message.content.relates_to, Some(Relation::Replacement(_))))
+                .then(|| message.event_id.clone())
+        }
+        AnySyncMessageLikeEvent::Sticker(message) => {
+            message.as_original().map(|message| message.event_id.clone())
+        }
+        AnySyncMessageLikeEvent::PollStart(message) => {
+            let message = message.as_original()?;
+            (!matches!(message.content.relates_to, Some(Relation::Replacement(_))))
+                .then(|| message.event_id.clone())
+        }
+        AnySyncMessageLikeEvent::UnstablePollStart(message) => {
+            use ruma::events::poll::unstable_start::UnstablePollStartEventContent;
+            let message = message.as_original()?;
+            matches!(message.content, UnstablePollStartEventContent::New(_))
+                .then(|| message.event_id.clone())
+        }
+        _ => None,
+    }
 }
 
 /// Strip bundled summaries, retaining replacement candidates.
