@@ -28,10 +28,7 @@ use eyeball::SharedObservable;
 use eyeball_im::VectorDiff;
 use matrix_sdk_base::{
     RoomInfoNotableUpdateReasons, apply_redaction,
-    event_cache::{
-        Event, Gap,
-        store::{EventCacheStoreError, EventCacheStoreLockGuard},
-    },
+    event_cache::{Event, Gap, store::EventCacheStoreLockGuard},
     linked_chunk::{
         ChunkContent, ChunkIdentifierGenerator, LinkedChunkId, OwnedLinkedChunkId, Position,
         Update, lazy_loader,
@@ -62,7 +59,7 @@ use super::{
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
             persistence::{
                 find_event, find_event_relations, find_event_with_relations,
-                load_last_chunk_and_metadata, send_updates_to_store,
+                is_undecodable_event_error, load_last_chunk_and_metadata, send_updates_to_store,
             },
             states::{ReloadPreprocessing, StateLockReadGuard, StateLockWriteGuard},
         },
@@ -478,11 +475,7 @@ impl RoomEventCacheState {
                     // The target is stored but can't be decoded. Keep its
                     // redaction pending: failing here would fail every sync for
                     // this room.
-                    Err(EventCacheError::Storage(
-                        err @ (EventCacheStoreError::Encryption(_)
-                        | EventCacheStoreError::Serialization(_)
-                        | EventCacheStoreError::InvalidData { .. }),
-                    )) => {
+                    Err(err) if is_undecodable_event_error(&err) => {
                         error!("skipping a redacted event that can't be decoded: {err}");
                         continue;
                     }
@@ -1582,7 +1575,18 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         self.remember_redaction(event);
 
         // Replace the redacted event by a redacted form, if we knew about it.
-        let Some((location, mut target_event)) = self.find_event(&target_event_id).await? else {
+        let found = match self.find_event(&target_event_id).await {
+            Ok(found) => found,
+            // The target is stored but can't be decoded. Keep its redaction
+            // pending and let the sync continue: failing here would fail this
+            // sync, and every later one, for the room.
+            Err(err) if is_undecodable_event_error(&err) => {
+                error!("skipping a redacted event that can't be decoded: {err}");
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        let Some((location, mut target_event)) = found else {
             trace!("redacted event is missing from the linked chunk");
             return Ok(());
         };
