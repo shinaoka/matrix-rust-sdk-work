@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modified for the Koushi desktop fork (#2783 position-bounded persisted chunk
+// reads); see docs/upstream/matrix-rust-sdk-feedback.md in the Koushi
+// repository.
+
 //! An SQLite-based backend for the [`EventCacheStore`].
 
 use std::{
@@ -20,7 +24,10 @@ use std::{
     iter::once,
     ops::{Deref, Not},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use async_trait::async_trait;
@@ -32,7 +39,7 @@ use matrix_sdk_base::{
         Event, Gap,
         store::{
             DeferredSearchPage, DeferredSearchRoom, EventCacheStore, PersistedChunkTopology,
-            extract_event_relation,
+            PersistedEventReadDiagnostics, extract_event_relation,
         },
         thread::ThreadInfo,
     },
@@ -105,6 +112,18 @@ const MAX_CHUNK_ID_SQL: &str = "SELECT MAX(id) FROM linked_chunks WHERE linked_c
 const CHUNK_METADATA_SQL: &str =
     "SELECT id, previous, next, CASE WHEN type = 'G' THEN 0 ELSE event_count END
      FROM linked_chunks WHERE linked_chunk_id = ? ORDER BY id";
+
+const CHUNK_ROW_SQL: &str =
+    "SELECT id, previous, next, type FROM linked_chunks WHERE linked_chunk_id = ? AND id = ?";
+
+const EVENTS_BEFORE_POSITION_SQL: &str = "SELECT events.content \
+     FROM event_chunks ec, events \
+     WHERE events.event_id = ec.event_id AND ec.chunk_id = ? \
+       AND ec.linked_chunk_id = ? AND ec.position < ? \
+     ORDER BY ec.position ASC";
+
+const CHUNK_HAS_EVENTS_AFTER_POSITION_SQL: &str = "SELECT EXISTS(SELECT 1 FROM event_chunks \
+     WHERE linked_chunk_id = ? AND chunk_id = ? AND position > ?)";
 
 /// The string used to identify a chunk of type events, in the `type` field in
 /// the database.
@@ -201,6 +220,81 @@ impl EncryptableStore for Encryption {
     }
 }
 
+/// Content-free aggregate counters for persisted event-body reads.
+#[derive(Default)]
+struct PersistedReadCounters {
+    chunk_body_opens: AtomicU64,
+    bounded_chunk_body_opens: AtomicU64,
+    body_rows_decoded: AtomicU64,
+    bounded_body_rows_decoded: AtomicU64,
+    body_bytes_decoded: AtomicU64,
+    body_read_cpu_nanos: AtomicU64,
+}
+
+impl PersistedReadCounters {
+    fn record_chunk_body_read(&self, rows: u64, bytes: u64, bounded: bool, cpu_nanos: u64) {
+        self.chunk_body_opens.fetch_add(1, Ordering::Relaxed);
+        if bounded {
+            self.bounded_chunk_body_opens.fetch_add(1, Ordering::Relaxed);
+        }
+        self.body_rows_decoded.fetch_add(rows, Ordering::Relaxed);
+        if bounded {
+            self.bounded_body_rows_decoded.fetch_add(rows, Ordering::Relaxed);
+        }
+        self.body_bytes_decoded.fetch_add(bytes, Ordering::Relaxed);
+        self.body_read_cpu_nanos.fetch_add(cpu_nanos, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> PersistedEventReadDiagnostics {
+        PersistedEventReadDiagnostics {
+            chunk_body_opens: self.chunk_body_opens.load(Ordering::Relaxed),
+            bounded_chunk_body_opens: self.bounded_chunk_body_opens.load(Ordering::Relaxed),
+            body_rows_decoded: self.body_rows_decoded.load(Ordering::Relaxed),
+            bounded_body_rows_decoded: self.bounded_body_rows_decoded.load(Ordering::Relaxed),
+            body_bytes_decoded: self.body_bytes_decoded.load(Ordering::Relaxed),
+            body_read_cpu_nanos: self.body_read_cpu_nanos.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// CPU time of the current thread, in nanoseconds, when the platform exposes
+/// it.
+fn current_thread_cpu_nanos() -> u64 {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    {
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+
+        unsafe extern "C" {
+            fn clock_gettime(clock_id: i32, tp: *mut Timespec) -> i32;
+        }
+
+        const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+        let mut timespec = Timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `clock_gettime` writes one `Timespec` to the provided
+        // pointer; the pointer is valid for the duration of the call.
+        let rc = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut timespec) };
+        if rc != 0 {
+            return 0;
+        }
+        (timespec.tv_sec.max(0) as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(timespec.tv_nsec.max(0) as u64)
+    }
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    {
+        0
+    }
+}
+
+struct ChunkLoadContext<'a> {
+    encryption: &'a Encryption,
+    counters: &'a PersistedReadCounters,
+}
+
 /// An SQLite-based event cache store.
 #[derive(Clone)]
 pub struct SqliteEventCacheStore {
@@ -218,6 +312,9 @@ pub struct SqliteEventCacheStore {
 
     /// Retained so we can re-apply runtime config on reopen.
     runtime_config: RuntimeConfig,
+
+    /// Content-free aggregate counters for persisted event-body reads.
+    read_counters: Arc<PersistedReadCounters>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -305,6 +402,7 @@ impl SqliteEventCacheStore {
             db_path,
             pool_config,
             runtime_config,
+            read_counters: Arc::new(PersistedReadCounters::default()),
         })
     }
 
@@ -493,6 +591,27 @@ fn walk_boundary(
     Ok(None)
 }
 
+fn decode_event_rows(
+    encryption: &Encryption,
+    rows: impl Iterator<Item = rusqlite::Result<Vec<u8>>>,
+    counters: &PersistedReadCounters,
+    bounded: bool,
+) -> Result<Vec<Event>> {
+    let cpu_start = current_thread_cpu_nanos();
+    let mut events = Vec::new();
+    let mut bytes = 0u64;
+
+    for event_data in rows {
+        let event_data = event_data?;
+        bytes = bytes.saturating_add(event_data.len() as u64);
+        events.push(encryption.decode_event(&event_data)?);
+    }
+
+    let cpu_nanos = current_thread_cpu_nanos().saturating_sub(cpu_start);
+    counters.record_chunk_body_read(events.len() as u64, bytes, bounded, cpu_nanos);
+    Ok(events)
+}
+
 trait TransactionExtForLinkedChunks {
     fn load_boundary_event(
         &self,
@@ -505,7 +624,7 @@ trait TransactionExtForLinkedChunks {
 
     fn rebuild_chunk(
         &self,
-        encryption: &Encryption,
+        load: &ChunkLoadContext<'_>,
         linked_chunk_id: &Key,
         previous: Option<u64>,
         index: u64,
@@ -525,19 +644,30 @@ trait TransactionExtForLinkedChunks {
         encryption: &Encryption,
         linked_chunk_id: &Key,
         chunk_id: ChunkIdentifier,
+        counters: &PersistedReadCounters,
+    ) -> Result<Vec<Event>>;
+
+    fn load_events_content_before_position(
+        &self,
+        encryption: &Encryption,
+        linked_chunk_id: &Key,
+        chunk_id: ChunkIdentifier,
+        before_position: u64,
+        counters: &PersistedReadCounters,
     ) -> Result<Vec<Event>>;
 }
 
 impl TransactionExtForLinkedChunks for Transaction<'_> {
     fn rebuild_chunk(
         &self,
-        encryption: &Encryption,
+        load: &ChunkLoadContext<'_>,
         linked_chunk_id: &Key,
         previous: Option<u64>,
         id: u64,
         next: Option<u64>,
         chunk_type: &str,
     ) -> Result<RawChunk<Event, Gap>> {
+        let encryption = load.encryption;
         let previous = previous.map(ChunkIdentifier::new);
         let next = next.map(ChunkIdentifier::new);
         let id = ChunkIdentifier::new(id);
@@ -551,7 +681,8 @@ impl TransactionExtForLinkedChunks for Transaction<'_> {
 
             CHUNK_TYPE_EVENT_TYPE_STRING => {
                 // It's events!
-                let events = self.load_events_content(encryption, linked_chunk_id, id)?;
+                let events =
+                    self.load_events_content(encryption, linked_chunk_id, id, load.counters)?;
                 Ok(RawChunk {
                     content: ChunkContent::Items(events),
                     previous,
@@ -648,23 +779,35 @@ impl TransactionExtForLinkedChunks for Transaction<'_> {
         encryption: &Encryption,
         linked_chunk_id: &Key,
         chunk_id: ChunkIdentifier,
+        counters: &PersistedReadCounters,
     ) -> Result<Vec<Event>> {
-        // Retrieve all the events from the database.
-        let mut events = Vec::new();
+        let mut statement = self.prepare(
+            "SELECT events.content \
+                FROM event_chunks ec, events \
+                WHERE events.event_id = ec.event_id AND ec.chunk_id = ? AND ec.linked_chunk_id = ? \
+                ORDER BY ec.position ASC",
+        )?;
+        let rows = statement
+            .query_map((chunk_id.index(), &linked_chunk_id), |row| row.get::<_, Vec<u8>>(0))?;
+        decode_event_rows(encryption, rows, counters, false)
+    }
 
-        for event_data in self
-            .prepare(
-                "SELECT events.content \
-                    FROM event_chunks ec, events \
-                    WHERE events.event_id = ec.event_id AND ec.chunk_id = ? AND ec.linked_chunk_id = ? \
-                    ORDER BY ec.position ASC",
-            )?
-            .query_map((chunk_id.index(), &linked_chunk_id), |row| row.get::<_, Vec<u8>>(0))?
-        {
-            events.push(encryption.decode_event(&event_data?)?);
-        }
-
-        Ok(events)
+    fn load_events_content_before_position(
+        &self,
+        encryption: &Encryption,
+        linked_chunk_id: &Key,
+        chunk_id: ChunkIdentifier,
+        before_position: u64,
+        counters: &PersistedReadCounters,
+    ) -> Result<Vec<Event>> {
+        // Seek the chunk's primary key up to, but excluding, the anchor
+        // position so already-processed bodies are not read or decoded.
+        let mut statement = self.prepare(EVENTS_BEFORE_POSITION_SQL)?;
+        let rows = statement
+            .query_map((chunk_id.index(), &linked_chunk_id, before_position), |row| {
+                row.get::<_, Vec<u8>>(0)
+            })?;
+        decode_event_rows(encryption, rows, counters, true)
     }
 }
 
@@ -1535,6 +1678,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         let hashed_linked_chunk_id =
             self.encryption.encode_linked_chunk(keys::LINKED_CHUNKS, &linked_chunk_id);
         let encryption = self.encryption.clone();
+        let counters = self.read_counters.clone();
 
         let result = self
             .read()
@@ -1543,6 +1687,7 @@ impl EventCacheStore for SqliteEventCacheStore {
                 let mut items = Vec::new();
 
                 // Use `ORDER BY id` to get a deterministic ordering for testing purposes.
+                let load = ChunkLoadContext { encryption: &encryption, counters: &counters };
                 for data in txn
                     .prepare(
                         "SELECT id, previous, next, type FROM linked_chunks WHERE linked_chunk_id = ? ORDER BY id",
@@ -1551,7 +1696,7 @@ impl EventCacheStore for SqliteEventCacheStore {
                 {
                     let (id, previous, next, chunk_type) = data?;
                     let new = txn.rebuild_chunk(
-                        &encryption,
+                        &load,
                         &hashed_linked_chunk_id,
                         previous,
                         id,
@@ -1735,6 +1880,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         let hashed_linked_chunk_id =
             self.encryption.encode_linked_chunk(keys::LINKED_CHUNKS, &linked_chunk_id);
         let encryption = self.encryption.clone();
+        let counters = self.read_counters.clone();
 
         self
             .read()
@@ -1794,13 +1940,14 @@ impl EventCacheStore for SqliteEventCacheStore {
                 };
 
                 // Build the chunk.
+                let load = ChunkLoadContext { encryption: &encryption, counters: &counters };
                 let last_chunk = txn.rebuild_chunk(
-                    &encryption,
+                    &load,
                     &hashed_linked_chunk_id,
                     previous_chunk,
                     chunk_identifier,
                     None,
-                    &chunk_type
+                    &chunk_type,
                 )?;
 
                 Ok((Some(last_chunk), chunk_identifier_generator))
@@ -1819,6 +1966,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         let hashed_linked_chunk_id =
             self.encryption.encode_linked_chunk(keys::LINKED_CHUNKS, &linked_chunk_id);
         let encryption = self.encryption.clone();
+        let counters = self.read_counters.clone();
 
         self.read()
             .await?
@@ -1838,8 +1986,9 @@ impl EventCacheStore for SqliteEventCacheStore {
                 };
 
                 // Build the chunk.
+                let load = ChunkLoadContext { encryption: &encryption, counters: &counters };
                 let last_chunk = txn.rebuild_chunk(
-                    &encryption,
+                    &load,
                     &hashed_linked_chunk_id,
                     previous_chunk,
                     chunk_identifier,
@@ -1848,6 +1997,87 @@ impl EventCacheStore for SqliteEventCacheStore {
                 )?;
 
                 Ok(Some(last_chunk))
+            })
+            .await
+    }
+
+    #[instrument(skip(self))]
+    async fn load_chunk_events_before_position(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_id: ChunkIdentifier,
+        before_position: u64,
+    ) -> Result<Option<RawChunk<Event, Gap>>, Self::Error> {
+        let _timer = timer!("method");
+
+        let hashed_linked_chunk_id =
+            self.encryption.encode_linked_chunk(keys::LINKED_CHUNKS, &linked_chunk_id);
+        let encryption = self.encryption.clone();
+        let counters = self.read_counters.clone();
+
+        self.read()
+            .await?
+            .with_transaction(move |txn| -> Result<_> {
+                let Some((chunk_identifier, previous_chunk, next_chunk, chunk_type)) = txn
+                    .prepare(CHUNK_ROW_SQL)?
+                    .query_one((&hashed_linked_chunk_id, chunk_id.index()), Self::map_row_to_chunk)
+                    .optional()?
+                else {
+                    return Ok(None);
+                };
+
+                let identifier = ChunkIdentifier::new(chunk_identifier);
+                let previous = previous_chunk.map(ChunkIdentifier::new);
+                let next = next_chunk.map(ChunkIdentifier::new);
+                let content = match chunk_type.as_str() {
+                    CHUNK_TYPE_GAP_TYPE_STRING => {
+                        let gap =
+                            txn.load_gap_content(&encryption, &hashed_linked_chunk_id, identifier)?;
+                        ChunkContent::Gap(gap)
+                    }
+                    CHUNK_TYPE_EVENT_TYPE_STRING => {
+                        let events = txn.load_events_content_before_position(
+                            &encryption,
+                            &hashed_linked_chunk_id,
+                            identifier,
+                            before_position,
+                            &counters,
+                        )?;
+                        ChunkContent::Items(events)
+                    }
+                    other => {
+                        return Err(Error::InvalidData {
+                            details: format!("a linked chunk has an unknown type {other}"),
+                        });
+                    }
+                };
+
+                Ok(Some(RawChunk { content, previous, identifier, next }))
+            })
+            .await
+    }
+
+    fn persisted_event_read_diagnostics(&self) -> PersistedEventReadDiagnostics {
+        self.read_counters.snapshot()
+    }
+
+    #[instrument(skip(self))]
+    async fn chunk_has_events_after_position(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_id: ChunkIdentifier,
+        after_position: u64,
+    ) -> Result<bool, Self::Error> {
+        let hashed_linked_chunk_id =
+            self.encryption.encode_linked_chunk(keys::LINKED_CHUNKS, &linked_chunk_id);
+        self.read()
+            .await?
+            .with_transaction(move |txn| -> Result<_> {
+                Ok(txn.query_row(
+                    CHUNK_HAS_EVENTS_AFTER_POSITION_SQL,
+                    (&hashed_linked_chunk_id, chunk_id.index(), after_position),
+                    |row| row.get(0),
+                )?)
             })
             .await
     }
@@ -2569,6 +2799,10 @@ mod tests {
                     REFERENCES linked_chunks(linked_chunk_id, id) ON DELETE CASCADE
             ) WITHOUT ROWID;
             CREATE INDEX event_chunks_event_id_idx ON event_chunks(event_id);
+            CREATE TABLE events (
+                event_id BLOB, content BLOB NOT NULL,
+                PRIMARY KEY (event_id)
+            ) WITHOUT ROWID;
             WITH RECURSIVE seq(i) AS (
                 VALUES(0) UNION ALL SELECT i + 1 FROM seq WHERE i < 9999
             )
@@ -2577,6 +2811,10 @@ mod tests {
             WITH positions(p) AS (VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9))
             INSERT INTO event_chunks
             SELECT linked_chunk_id, id, p, 'event' || id || ':' || p
+            FROM linked_chunks CROSS JOIN positions;
+            WITH positions(p) AS (VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9))
+            INSERT INTO events
+            SELECT 'event' || id || ':' || p, 'event' || id || ':' || p
             FROM linked_chunks CROSS JOIN positions;
             INSERT INTO linked_chunks VALUES ('other', 0, NULL, NULL, 'E');",
         )
@@ -2613,11 +2851,29 @@ mod tests {
         let mut max_id = db.prepare(super::MAX_CHUNK_ID_SQL).unwrap();
         assert_eq!(max_id.query_row(["room"], |row| row.get::<_, u64>(0)).unwrap(), 9999);
 
+        let mut chunk_row = db.prepare(super::CHUNK_ROW_SQL).unwrap();
+        assert_eq!(chunk_row.query_row(("room", 9000), |row| row.get::<_, u64>(0)).unwrap(), 9000);
+        let mut before_position = db.prepare(super::EVENTS_BEFORE_POSITION_SQL).unwrap();
+        let older_positions = before_position
+            .query_map((9000, "room", 5), |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(older_positions.len(), 5);
+        assert!(older_positions.iter().all(|content| content.starts_with("event9000:")));
+
+        let mut has_after = db.prepare(super::CHUNK_HAS_EVENTS_AFTER_POSITION_SQL).unwrap();
+        assert!(has_after.query_row(("room", 9000, 8), |row| row.get::<_, bool>(0)).unwrap());
+        assert!(!has_after.query_row(("room", 9000, 9), |row| row.get::<_, bool>(0)).unwrap());
+
         let lookup_steps = [
             previous.get_status(StatementStatus::VmStep),
             duplicates.get_status(StatementStatus::VmStep),
             tail.get_status(StatementStatus::VmStep),
             max_id.get_status(StatementStatus::VmStep),
+            chunk_row.get_status(StatementStatus::VmStep),
+            before_position.get_status(StatementStatus::VmStep),
+            has_after.get_status(StatementStatus::VmStep),
         ];
         assert!(lookup_steps.iter().all(|steps| *steps < 200), "{lookup_steps:?}");
 

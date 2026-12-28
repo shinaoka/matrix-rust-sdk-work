@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License
 
+// Modified for the Koushi desktop fork (#2783 position-bounded persisted chunk
+// reads); see docs/upstream/matrix-rust-sdk-feedback.md in the Koushi
+// repository.
+
 #![cfg_attr(not(test), allow(unused))]
 
 use std::{
@@ -438,6 +442,39 @@ impl EventCacheStore for IndexeddbEventCacheStore {
         } else {
             Ok(None)
         }
+    }
+
+    #[instrument(skip(self))]
+    async fn load_chunk_events_before_position(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_id: ChunkIdentifier,
+        before_position: u64,
+    ) -> Result<Option<RawChunk<Event, Gap>>, IndexeddbEventCacheStoreError> {
+        let _timer = timer!("method");
+
+        let transaction = self.transaction(
+            &[keys::LINKED_CHUNKS, keys::EVENTS, keys::GAPS],
+            IdbTransactionMode::Readonly,
+        )?;
+        Ok(transaction
+            .load_chunk_by_id_before_position(linked_chunk_id, chunk_id, before_position)
+            .await?)
+    }
+
+    #[instrument(skip(self))]
+    async fn chunk_has_events_after_position(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_id: ChunkIdentifier,
+        after_position: u64,
+    ) -> Result<bool, IndexeddbEventCacheStoreError> {
+        let _timer = timer!("method");
+
+        let transaction = self.transaction(&[keys::EVENTS], IdbTransactionMode::Readonly)?;
+        Ok(transaction
+            .chunk_has_events_after_position(linked_chunk_id, chunk_id, after_position)
+            .await?)
     }
 
     #[instrument(skip(self))]

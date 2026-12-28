@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modified for the Koushi desktop fork (#2783 position-bounded persisted chunk
+// reads); see docs/upstream/matrix-rust-sdk-feedback.md in the Koushi
+// repository.
+
 use std::{fmt, sync::Arc};
 
 use async_trait::async_trait;
@@ -27,7 +31,7 @@ use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, events::relation::Relatio
 
 use super::{
     super::{Event, Gap, thread::ThreadInfo},
-    EventCacheStoreError, PersistedChunkTopology,
+    EventCacheStoreError, PersistedChunkTopology, PersistedEventReadDiagnostics,
 };
 
 /// A default capacity for linked chunks, when manipulating in conjunction with
@@ -211,6 +215,36 @@ pub trait EventCacheStore: AsyncTraitDeps {
         linked_chunk_id: LinkedChunkId<'_>,
         before_chunk_identifier: ChunkIdentifier,
     ) -> Result<Option<RawChunk<Event, Gap>>, Self::Error>;
+
+    /// Load one chunk, returning only items whose persisted position is
+    /// strictly less than `before_position`.
+    ///
+    /// Gap chunks are returned unchanged and a missing chunk returns `None`.
+    /// Stores with sparse stored positions must filter by the stored position,
+    /// not by a dense item count.
+    #[doc(hidden)]
+    async fn load_chunk_events_before_position(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_id: ChunkIdentifier,
+        before_position: u64,
+    ) -> Result<Option<RawChunk<Event, Gap>>, Self::Error>;
+
+    /// Whether a chunk holds an item at a persisted position strictly greater
+    /// than `after_position`.
+    #[doc(hidden)]
+    async fn chunk_has_events_after_position(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_id: ChunkIdentifier,
+        after_position: u64,
+    ) -> Result<bool, Self::Error>;
+
+    /// Content-free aggregate counters for persisted event-body reads.
+    #[doc(hidden)]
+    fn persisted_event_read_diagnostics(&self) -> PersistedEventReadDiagnostics {
+        PersistedEventReadDiagnostics::default()
+    }
 
     /// Load the [`ThreadInfo`] associated to `room_id` and `thread_id`.
     ///
@@ -460,6 +494,34 @@ impl<T: EventCacheStore> EventCacheStore for EraseEventCacheStoreError<T> {
             .load_previous_chunk(linked_chunk_id, before_chunk_identifier)
             .await
             .map_err(Into::into)
+    }
+
+    async fn load_chunk_events_before_position(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_id: ChunkIdentifier,
+        before_position: u64,
+    ) -> Result<Option<RawChunk<Event, Gap>>, Self::Error> {
+        self.0
+            .load_chunk_events_before_position(linked_chunk_id, chunk_id, before_position)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn chunk_has_events_after_position(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_id: ChunkIdentifier,
+        after_position: u64,
+    ) -> Result<bool, Self::Error> {
+        self.0
+            .chunk_has_events_after_position(linked_chunk_id, chunk_id, after_position)
+            .await
+            .map_err(Into::into)
+    }
+
+    fn persisted_event_read_diagnostics(&self) -> PersistedEventReadDiagnostics {
+        self.0.persisted_event_read_diagnostics()
     }
 
     async fn load_thread_info(

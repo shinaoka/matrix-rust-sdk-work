@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modified for the Koushi desktop fork (#2783 position-bounded persisted chunk
+// reads); see docs/upstream/matrix-rust-sdk-feedback.md in the Koushi
+// repository.
+
 //! The event cache stores holds events when the cache was
 //! activated to save bandwidth at the cost of increased storage space usage.
 //!
@@ -84,6 +88,27 @@ impl fmt::Debug for PersistedChunkTopology {
             .field("event_bodies_decoded", &self.event_bodies_decoded)
             .finish()
     }
+}
+
+/// Content-free aggregate counters for persisted event-body reads.
+///
+/// Used to attribute SQLite history/timeline body work without exporting room,
+/// chunk, or event identities.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PersistedEventReadDiagnostics {
+    /// Event-chunk body opens (full or position-bounded).
+    pub chunk_body_opens: u64,
+    /// Of those, opens bounded to positions strictly older than an anchor.
+    pub bounded_chunk_body_opens: u64,
+    /// Event bodies decoded.
+    pub body_rows_decoded: u64,
+    /// Of those, decoded by position-bounded opens.
+    pub bounded_body_rows_decoded: u64,
+    /// Encoded event-body bytes read from storage before decoding.
+    pub body_bytes_decoded: u64,
+    /// CPU nanoseconds spent in persisted body reads (Linux worker threads).
+    pub body_read_cpu_nanos: u64,
 }
 
 /// The high-level public type to represent an `EventCacheStore` lock.
