@@ -25,6 +25,8 @@ use ruma::{
 use tokio::sync::broadcast::{Receiver, Sender};
 
 use super::super::TimelineVectorDiffs;
+#[cfg(feature = "experimental-search")]
+use crate::search_index::is_timeline_search_correction;
 
 /// An update related to events happened in a room.
 #[derive(Debug, Clone)]
@@ -213,7 +215,7 @@ impl LinkedChunkUpdateSender {
                 } else {
                     let total = events.len() as u64;
                     let corrections: Vec<_> =
-                        events.into_iter().filter(is_search_correction_event).collect();
+                        events.into_iter().filter(is_timeline_search_correction).collect();
                     let dropped = total.saturating_sub(corrections.len() as u64);
                     if dropped > 0 {
                         policy.record_skipped_live_batch(dropped);
@@ -269,25 +271,5 @@ impl RoomEventCacheUpdateSender {
     /// Create a new [`Receiver`] of [`RoomEventCacheUpdate`].
     pub(super) fn new_room_receiver(&self) -> Receiver<RoomEventCacheUpdate> {
         self.room_sender.subscribe()
-    }
-}
-
-/// Whether this cached event is a correction (redaction or replacement edit)
-/// rather than a new searchable root.
-#[cfg(feature = "experimental-search")]
-fn is_search_correction_event(event: &Event) -> bool {
-    use ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent, room::message::Relation};
-    if event.kind.is_utd() {
-        return false;
-    }
-    let Ok(AnySyncTimelineEvent::MessageLike(message)) = event.raw().deserialize() else {
-        return false;
-    };
-    match message {
-        AnySyncMessageLikeEvent::RoomRedaction(_) => true,
-        AnySyncMessageLikeEvent::RoomMessage(message) => message
-            .as_original()
-            .is_some_and(|m| matches!(m.content.relates_to, Some(Relation::Replacement(_)))),
-        _ => false,
     }
 }

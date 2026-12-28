@@ -1622,12 +1622,12 @@ impl EventCacheStore for SqliteEventCacheStore {
         &self,
         room: &RoomId,
         through: i64,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<u64, Self::Error> {
         let room_key = self.encryption.encode_room_id(keys::EVENTS, room);
         self.write()
             .await?
             .with_immediate_transaction(move |txn| {
-                txn.execute(
+                let acknowledged = txn.execute(
                     "DELETE FROM deferred_search WHERE room_key = ?1 AND sequence <= ?2",
                     (&room_key, through),
                 )?;
@@ -1638,7 +1638,7 @@ impl EventCacheStore for SqliteEventCacheStore {
                      )",
                     (room_key,),
                 )?;
-                Ok(())
+                Ok(acknowledged as u64)
             })
             .await
     }

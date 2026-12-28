@@ -574,7 +574,7 @@ impl SearchIndexGuard<'_> {
 
 /// Whether a timeline event is a correction (redaction or replacement edit)
 /// rather than a new searchable root.
-fn is_timeline_search_correction(event: &TimelineEvent) -> bool {
+pub(crate) fn is_timeline_search_correction(event: &TimelineEvent) -> bool {
     if event.kind.is_utd() {
         return false;
     }

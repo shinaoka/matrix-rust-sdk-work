@@ -130,13 +130,14 @@ pub trait EventCacheStore: AsyncTraitDeps {
         Ok(None)
     }
 
-    /// Clear only the sequence prefix acknowledged by the search writer.
+    /// Clear only the sequence prefix acknowledged by the search writer, and
+    /// return how many queued events it held.
     async fn acknowledge_deferred_search(
         &self,
         _room: &RoomId,
         _through: i64,
-    ) -> Result<(), Self::Error> {
-        Ok(())
+    ) -> Result<u64, Self::Error> {
+        Ok(0)
     }
 
     /// Return which of these event IDs still belong to the deferred queue.
@@ -445,7 +446,7 @@ impl<T: EventCacheStore> EventCacheStore for EraseEventCacheStoreError<T> {
         &self,
         room: &RoomId,
         through: i64,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<u64, Self::Error> {
         self.0.acknowledge_deferred_search(room, through).await.map_err(Into::into)
     }
 

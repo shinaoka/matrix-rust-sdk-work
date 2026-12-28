@@ -520,6 +520,17 @@ async fn index_live_events(
         return true;
     }
     let allow_new_content = policy.allows_room(room_id);
+    if !allow_new_content {
+        // The room was disabled after this batch was admitted: the writer below
+        // keeps only its corrections.
+        let skipped = events
+            .iter()
+            .filter(|event| !crate::search_index::is_timeline_search_correction(event))
+            .count() as u64;
+        if skipped > 0 {
+            policy.record_skipped_live_batch(skipped);
+        }
+    }
     let result = guard
         .bulk_handle_timeline_event_with_policy(
             events.into_iter(),
@@ -576,8 +587,9 @@ async fn drain_due_search_rooms(
             // the room is enabled again (#2780).
             let (EventCacheStoreLockState::Clean(store) | EventCacheStoreLockState::Dirty(store)) =
                 store_lock.lock().await?;
-            store.acknowledge_deferred_search(&pending.room_id, pending.through).await?;
-            indexing_policy.record_skipped_live_batch(0);
+            let dropped =
+                store.acknowledge_deferred_search(&pending.room_id, pending.through).await?;
+            indexing_policy.record_skipped_live_batch(dropped);
             continue;
         }
         let delay = if room.is_low_priority() { policy.low_priority } else { policy.normal };
