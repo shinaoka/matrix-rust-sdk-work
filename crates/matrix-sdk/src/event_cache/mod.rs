@@ -28,13 +28,13 @@
 #![forbid(missing_docs)]
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     num::NonZeroUsize,
     ops::Deref,
     sync::{
         Arc, OnceLock, RwLock as StdRwLock, RwLockReadGuard, RwLockWriteGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -456,6 +456,111 @@ pub struct EventCacheMemoryDiagnostics {
     pub history_rehydrations: u64,
 }
 
+/// Local per-room search-indexing gate (#2780).
+///
+/// The embedder updates the disabled room set as its local preference and
+/// Space graph change. Live indexing drops newly searchable roots while a room
+/// is disabled, still applying redactions (and converting edits to removals so
+/// obsolete content stays absent), while the crawler checks the same policy
+/// under the index writer lock before committing a page.
+#[cfg(feature = "experimental-search")]
+#[derive(Debug, Default)]
+pub struct SearchIndexingPolicy {
+    disabled_rooms: StdRwLock<HashSet<OwnedRoomId>>,
+    block_all: AtomicBool,
+    blocked_work: AtomicBool,
+    excluded_rooms: AtomicU64,
+    rejected_crawl_pages: AtomicU64,
+    skipped_live_batches: AtomicU64,
+    skipped_live_events: AtomicU64,
+}
+
+/// Content-free aggregate counters for the local search-indexing policy (#2780).
+#[cfg(feature = "experimental-search")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SearchIndexingPolicyDiagnostics {
+    /// Rooms whose effective local indexing policy is disabled.
+    pub excluded_rooms: u64,
+    /// Crawl pages rejected because the room became disabled before commit.
+    pub rejected_crawl_pages: u64,
+    /// Live search batches whose new content was skipped while disabled.
+    pub skipped_live_batches: u64,
+    /// Live timeline events whose new content was skipped while disabled.
+    pub skipped_live_events: u64,
+}
+
+#[cfg(feature = "experimental-search")]
+impl SearchIndexingPolicy {
+    /// Replace the disabled-room set and clear the conservative startup hold.
+    pub fn set_disabled_rooms(&self, rooms: impl IntoIterator<Item = OwnedRoomId>) {
+        let rooms: HashSet<OwnedRoomId> = rooms.into_iter().collect();
+        *self.disabled_rooms.write().unwrap_or_else(|e| e.into_inner()) = rooms;
+        self.excluded_rooms.store(
+            self.disabled_rooms.read().unwrap_or_else(|e| e.into_inner()).len() as u64,
+            Ordering::Relaxed,
+        );
+        // Install the new room set before releasing the hold, so a concurrent
+        // writer can never observe an unheld empty set.
+        self.block_all.store(false, Ordering::Release);
+    }
+
+    /// Hold all new searchable content until the joined Space graph is known.
+    pub fn set_block_all(&self, block: bool) {
+        if block {
+            self.block_all.store(true, Ordering::Release);
+            self.excluded_rooms.store(0, Ordering::Relaxed);
+            self.disabled_rooms.write().unwrap_or_else(|e| e.into_inner()).clear();
+        } else {
+            self.block_all.store(false, Ordering::Release);
+        }
+    }
+
+    /// Whether the conservative startup hold is active.
+    pub fn is_block_all(&self) -> bool {
+        self.block_all.load(Ordering::Acquire)
+    }
+
+    /// Remember that live or deferred work was skipped while the startup hold
+    /// was active, so the embedder can schedule a catch-up after release.
+    pub fn mark_blocked_work(&self) {
+        self.blocked_work.store(true, Ordering::Release);
+    }
+
+    /// Take and clear whether work was skipped while the startup hold was active.
+    pub fn take_blocked_work(&self) -> bool {
+        self.blocked_work.swap(false, Ordering::AcqRel)
+    }
+
+    /// Whether new searchable content may be indexed for `room_id`.
+    pub fn allows_room(&self, room_id: &RoomId) -> bool {
+        if self.block_all.load(Ordering::Acquire) {
+            return false;
+        }
+        !self.disabled_rooms.read().unwrap_or_else(|e| e.into_inner()).contains(room_id)
+    }
+
+    /// Count one crawl page whose new content was rejected by this policy.
+    pub fn record_rejected_crawl_page(&self) {
+        self.rejected_crawl_pages.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count a live batch whose new content was skipped by this policy.
+    pub fn record_skipped_live_batch(&self, events: u64) {
+        self.skipped_live_batches.fetch_add(1, Ordering::Relaxed);
+        self.skipped_live_events.fetch_add(events, Ordering::Relaxed);
+    }
+
+    /// Snapshot the content-free policy counters.
+    pub fn diagnostics(&self) -> SearchIndexingPolicyDiagnostics {
+        SearchIndexingPolicyDiagnostics {
+            excluded_rooms: self.excluded_rooms.load(Ordering::Relaxed),
+            rejected_crawl_pages: self.rejected_crawl_pages.load(Ordering::Relaxed),
+            skipped_live_batches: self.skipped_live_batches.load(Ordering::Relaxed),
+            skipped_live_events: self.skipped_live_events.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// How long the search worker coalesces newly received room messages.
 #[cfg(feature = "experimental-search")]
 #[derive(Clone, Copy, Debug)]
@@ -481,6 +586,9 @@ impl EventCache {
             #[cfg(feature = "experimental-search")]
             search_index_sender,
         );
+        #[cfg(feature = "experimental-search")]
+        let linked_chunk_update_sender = linked_chunk_update_sender
+            .with_search_indexing_policy(client.search_indexing_policy.clone());
 
         #[cfg(feature = "experimental-search")]
         let linked_chunk_update_sender =

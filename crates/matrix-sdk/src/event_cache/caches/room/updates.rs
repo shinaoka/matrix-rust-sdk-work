@@ -132,6 +132,8 @@ pub struct LinkedChunkUpdateSender {
     defer_search: bool,
     #[cfg(feature = "experimental-search")]
     search_index_sender: tokio::sync::mpsc::UnboundedSender<(OwnedRoomId, Vec<Event>)>,
+    #[cfg(feature = "experimental-search")]
+    search_indexing_policy: Option<std::sync::Arc<super::super::super::SearchIndexingPolicy>>,
 }
 
 impl LinkedChunkUpdateSender {
@@ -146,7 +148,18 @@ impl LinkedChunkUpdateSender {
             defer_search: false,
             #[cfg(feature = "experimental-search")]
             search_index_sender,
+            #[cfg(feature = "experimental-search")]
+            search_indexing_policy: None,
         }
+    }
+
+    #[cfg(feature = "experimental-search")]
+    pub(crate) fn with_search_indexing_policy(
+        mut self,
+        policy: std::sync::Arc<super::super::super::SearchIndexingPolicy>,
+    ) -> Self {
+        self.search_indexing_policy = Some(policy);
+        self
     }
 
     #[cfg(feature = "experimental-search")]
@@ -185,6 +198,31 @@ impl LinkedChunkUpdateSender {
     /// Send events of a room to the search index only.
     #[cfg(feature = "experimental-search")]
     pub fn send_to_search_index(&self, room_id: OwnedRoomId, events: Vec<Event>) {
+        if events.is_empty() {
+            return;
+        }
+        let events = match self.search_indexing_policy.as_ref() {
+            Some(policy) => {
+                if policy.is_block_all() {
+                    policy.mark_blocked_work();
+                    policy.record_skipped_live_batch(events.len() as u64);
+                    return;
+                }
+                if policy.allows_room(&room_id) {
+                    events
+                } else {
+                    let total = events.len() as u64;
+                    let corrections: Vec<_> =
+                        events.into_iter().filter(is_search_correction_event).collect();
+                    let dropped = total.saturating_sub(corrections.len() as u64);
+                    if dropped > 0 {
+                        policy.record_skipped_live_batch(dropped);
+                    }
+                    corrections
+                }
+            }
+            None => events,
+        };
         if !events.is_empty() {
             let _ = self.search_index_sender.send((room_id, events));
         }
@@ -231,5 +269,25 @@ impl RoomEventCacheUpdateSender {
     /// Create a new [`Receiver`] of [`RoomEventCacheUpdate`].
     pub(super) fn new_room_receiver(&self) -> Receiver<RoomEventCacheUpdate> {
         self.room_sender.subscribe()
+    }
+}
+
+/// Whether this cached event is a correction (redaction or replacement edit)
+/// rather than a new searchable root.
+#[cfg(feature = "experimental-search")]
+fn is_search_correction_event(event: &Event) -> bool {
+    use ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent, room::message::Relation};
+    if event.kind.is_utd() {
+        return false;
+    }
+    let Ok(AnySyncTimelineEvent::MessageLike(message)) = event.raw().deserialize() else {
+        return false;
+    };
+    match message {
+        AnySyncMessageLikeEvent::RoomRedaction(_) => true,
+        AnySyncMessageLikeEvent::RoomMessage(message) => message
+            .as_original()
+            .is_some_and(|m| matches!(m.content.relates_to, Some(Relation::Replacement(_)))),
+        _ => false,
     }
 }

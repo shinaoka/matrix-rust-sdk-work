@@ -155,6 +155,8 @@ pub(crate) mod thread_subscriptions;
 
 pub use self::builder::{ClientBuildError, ClientBuilder, sanitize_server_name};
 #[cfg(feature = "experimental-search")]
+use crate::event_cache::SearchIndexingPolicy;
+#[cfg(feature = "experimental-search")]
 use crate::search_index::SearchIndex;
 
 /// How long the cached homeserver message retention configuration is
@@ -452,6 +454,10 @@ pub(crate) struct ClientInner {
     /// Handler for [`RoomIndex`]'s of each room
     search_index: SearchIndex,
 
+    #[cfg(feature = "experimental-search")]
+    /// Local per-room search-indexing policy (#2780).
+    pub(crate) search_indexing_policy: Arc<SearchIndexingPolicy>,
+
     /// A monitor for background tasks spawned by the client.
     pub(crate) task_monitor: TaskMonitor,
 
@@ -505,6 +511,7 @@ impl ClientInner {
         #[cfg(feature = "e2e-encryption")] enable_share_history_on_invite: bool,
         cross_process_lock_config: CrossProcessLockConfig,
         #[cfg(feature = "experimental-search")] search_index_handler: SearchIndex,
+        #[cfg(feature = "experimental-search")] search_indexing_policy: Arc<SearchIndexingPolicy>,
         thread_subscription_catchup: OnceCell<Arc<ThreadSubscriptionCatchup>>,
         media_fetcher: Arc<dyn MediaFetcher>,
     ) -> Arc<Self> {
@@ -552,6 +559,8 @@ impl ClientInner {
             server_max_upload_size: Mutex::new(OnceCell::new()),
             #[cfg(feature = "experimental-search")]
             search_index: search_index_handler,
+            #[cfg(feature = "experimental-search")]
+            search_indexing_policy,
             thread_subscription_catchup,
             #[cfg(feature = "unstable-msc4536")]
             global_profile_fetcher: StdOnceLock::new(),
@@ -4220,6 +4229,8 @@ impl Client {
                 cross_process_lock_config,
                 #[cfg(feature = "experimental-search")]
                 self.inner.search_index.clone(),
+                #[cfg(feature = "experimental-search")]
+                self.inner.search_indexing_policy.clone(),
                 self.inner.thread_subscription_catchup.clone(),
                 (*self.inner.media_fetcher.read().await).clone(),
             )
@@ -4366,6 +4377,12 @@ impl Client {
     #[cfg(feature = "experimental-search")]
     pub fn search_index(&self) -> &SearchIndex {
         &self.inner.search_index
+    }
+
+    /// The local per-room search-indexing policy (#2780).
+    #[cfg(feature = "experimental-search")]
+    pub fn search_indexing_policy(&self) -> &SearchIndexingPolicy {
+        &self.inner.search_indexing_policy
     }
 
     /// Whether the client is configured to take thread subscriptions (MSC4306

@@ -504,12 +504,33 @@ async fn index_live_events(
         return false;
     };
     let redaction_rules = room.clone_info().room_version_rules_or_default().redaction;
-    if client
-        .search_index()
-        .bulk_handle_timeline_event(events.into_iter(), &room_cache, room_id, &redaction_rules)
-        .await
-        .is_err()
-    {
+    let policy = client.search_indexing_policy();
+    if policy.is_block_all() {
+        policy.mark_blocked_work();
+        policy.record_skipped_live_batch(events.len() as u64);
+        return true;
+    }
+    let mut guard = client.search_index().lock().await;
+    // Re-check under the writer lock so a policy update fenced on the same
+    // lock cannot race a commit that checked before it.
+    if policy.is_block_all() {
+        drop(guard);
+        policy.mark_blocked_work();
+        policy.record_skipped_live_batch(events.len() as u64);
+        return true;
+    }
+    let allow_new_content = policy.allows_room(room_id);
+    let result = guard
+        .bulk_handle_timeline_event_with_policy(
+            events.into_iter(),
+            &room_cache,
+            room_id,
+            &redaction_rules,
+            allow_new_content,
+        )
+        .await;
+    drop(guard);
+    if result.is_err() {
         warn!("Failed to commit a live search batch");
         return false;
     }
@@ -539,6 +560,24 @@ async fn drain_due_search_rooms(
     for pending in rooms {
         let Some(room) = client.get_room(&pending.room_id) else { continue };
         if room.state() != crate::RoomState::Joined {
+            continue;
+        }
+        let indexing_policy = client.search_indexing_policy();
+        if indexing_policy.is_block_all() {
+            // Keep the durable queue intact until the embedder resolves the
+            // exact disabled set; it must not be dropped for rooms that are
+            // actually enabled.
+            indexing_policy.mark_blocked_work();
+            continue;
+        }
+        if !indexing_policy.allows_room(&pending.room_id) {
+            // Disabled rooms keep no unbounded deferred tail: drop the queued
+            // roots and let the durable crawl checkpoint catch them up after
+            // the room is enabled again (#2780).
+            let (EventCacheStoreLockState::Clean(store) | EventCacheStoreLockState::Dirty(store)) =
+                store_lock.lock().await?;
+            store.acknowledge_deferred_search(&pending.room_id, pending.through).await?;
+            indexing_policy.record_skipped_live_batch(0);
             continue;
         }
         let delay = if room.is_low_priority() { policy.low_priority } else { policy.normal };

@@ -144,6 +144,8 @@ pub struct ClientBuilder {
     search_index_store_kind: SearchIndexStoreKind,
     #[cfg(feature = "experimental-search")]
     live_search_batching: Option<crate::event_cache::LiveSearchBatching>,
+    #[cfg(feature = "experimental-search")]
+    search_indexing_block_all: bool,
     #[cfg(feature = "experimental-x509-identity-verification")]
     x509_signer: Option<Arc<dyn RawX509Signer>>,
     #[cfg(feature = "experimental-x509-identity-verification")]
@@ -191,6 +193,8 @@ impl ClientBuilder {
             search_index_store_kind: SearchIndexStoreKind::InMemory,
             #[cfg(feature = "experimental-search")]
             live_search_batching: None,
+            #[cfg(feature = "experimental-search")]
+            search_indexing_block_all: false,
             #[cfg(feature = "experimental-x509-identity-verification")]
             x509_signer: None,
             #[cfg(feature = "experimental-x509-identity-verification")]
@@ -658,6 +662,14 @@ impl ClientBuilder {
         self
     }
 
+    /// Hold all new searchable content until the embedder installs the exact
+    /// per-room policy (#2780).
+    #[cfg(feature = "experimental-search")]
+    pub fn with_search_indexing_block_all(mut self, block_all: bool) -> Self {
+        self.search_indexing_block_all = block_all;
+        self
+    }
+
     /// The signer we will use to sign master signing keys and outgoing secret
     /// requests.
     #[cfg(feature = "experimental-x509-identity-verification")]
@@ -817,6 +829,14 @@ impl ClientBuilder {
             self.cross_process_lock_config,
             #[cfg(feature = "experimental-search")]
             search_index,
+            #[cfg(feature = "experimental-search")]
+            {
+                let policy = Arc::new(crate::event_cache::SearchIndexingPolicy::default());
+                if self.search_indexing_block_all {
+                    policy.set_block_all(true);
+                }
+                policy
+            },
             thread_subscriptions_catchup,
             self.media_fetcher.clone(),
         )
