@@ -539,6 +539,12 @@ impl SearchIndexingPolicy {
         !self.disabled_rooms.read().unwrap_or_else(|e| e.into_inner()).contains(room_id)
     }
 
+    /// Whether `room_id` is disabled by name, so its deferred messages may be
+    /// dropped. A hold disables no room by name: it keeps every queue.
+    pub(crate) fn disables_room(&self, room_id: &RoomId) -> bool {
+        self.disabled_rooms.read().unwrap_or_else(|e| e.into_inner()).contains(room_id)
+    }
+
     /// Count one crawl page whose new content was rejected by this policy.
     pub fn record_rejected_crawl_page(&self) {
         self.rejected_crawl_pages.fetch_add(1, Ordering::Relaxed);

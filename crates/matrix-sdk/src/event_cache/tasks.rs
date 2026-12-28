@@ -508,18 +508,20 @@ async fn index_live_events(
     if policy.is_block_all() {
         policy.mark_blocked_work();
         policy.record_skipped_live_batch(events.len() as u64);
-        return true;
+        return false;
     }
     let mut guard = client.search_index().lock().await;
     // Re-check under the writer lock so a policy update fenced on the same
-    // lock cannot race a commit that checked before it.
-    if policy.is_block_all() {
+    // lock cannot race a commit that checked before it. The policy can change
+    // between the two reads; a room that is neither disabled by name nor
+    // allowed counts as held, so its batch is not acknowledged.
+    let allow_new_content = !policy.disables_room(room_id);
+    if allow_new_content && !policy.allows_room(room_id) {
         drop(guard);
         policy.mark_blocked_work();
         policy.record_skipped_live_batch(events.len() as u64);
-        return true;
+        return false;
     }
-    let allow_new_content = policy.allows_room(room_id);
     if !allow_new_content {
         // The room was disabled after this batch was admitted: the writer below
         // keeps only its corrections.
@@ -574,14 +576,7 @@ async fn drain_due_search_rooms(
             continue;
         }
         let indexing_policy = client.search_indexing_policy();
-        if indexing_policy.is_block_all() {
-            // Keep the durable queue intact until the embedder resolves the
-            // exact disabled set; it must not be dropped for rooms that are
-            // actually enabled.
-            indexing_policy.mark_blocked_work();
-            continue;
-        }
-        if !indexing_policy.allows_room(&pending.room_id) {
+        if indexing_policy.disables_room(&pending.room_id) {
             // Disabled rooms keep no unbounded deferred tail: drop the queued
             // roots and let the durable crawl checkpoint catch them up after
             // the room is enabled again (#2780).
@@ -590,6 +585,13 @@ async fn drain_due_search_rooms(
             let dropped =
                 store.acknowledge_deferred_search(&pending.room_id, pending.through).await?;
             indexing_policy.record_skipped_live_batch(dropped);
+            continue;
+        }
+        if !indexing_policy.allows_room(&pending.room_id) {
+            // Keep the durable queue intact until the embedder resolves the
+            // exact disabled set; it must not be dropped for rooms that are
+            // actually enabled.
+            indexing_policy.mark_blocked_work();
             continue;
         }
         let delay = if room.is_low_priority() { policy.low_priority } else { policy.normal };
