@@ -26,7 +26,7 @@ use tokio::sync::broadcast::{Receiver, Sender};
 
 use super::super::TimelineVectorDiffs;
 #[cfg(feature = "experimental-search")]
-use crate::search_index::is_timeline_search_correction;
+use crate::{event_cache::RoomSearchIndexing, search_index::is_timeline_search_correction};
 
 /// An update related to events happened in a room.
 #[derive(Debug, Clone)]
@@ -204,15 +204,14 @@ impl LinkedChunkUpdateSender {
             return;
         }
         let events = match self.search_indexing_policy.as_ref() {
-            Some(policy) => {
-                if policy.is_block_all() {
+            Some(policy) => match policy.room(&room_id) {
+                RoomSearchIndexing::Held => {
                     policy.mark_blocked_work();
                     policy.record_skipped_live_batch(events.len() as u64);
                     return;
                 }
-                if policy.allows_room(&room_id) {
-                    events
-                } else {
+                RoomSearchIndexing::Allowed => events,
+                RoomSearchIndexing::Excluded => {
                     let total = events.len() as u64;
                     let corrections: Vec<_> =
                         events.into_iter().filter(is_timeline_search_correction).collect();
@@ -222,7 +221,7 @@ impl LinkedChunkUpdateSender {
                     }
                     corrections
                 }
-            }
+            },
             None => events,
         };
         if !events.is_empty() {

@@ -466,16 +466,36 @@ pub struct EventCacheMemoryDiagnostics {
 #[cfg(feature = "experimental-search")]
 #[derive(Debug, Default)]
 pub struct SearchIndexingPolicy {
-    disabled_rooms: StdRwLock<HashSet<OwnedRoomId>>,
-    block_all: AtomicBool,
+    /// One lock for the hold and the disabled rooms, so no reader can combine
+    /// the hold of one policy with the rooms of another.
+    state: StdRwLock<SearchIndexingState>,
     blocked_work: AtomicBool,
-    excluded_rooms: AtomicU64,
     rejected_crawl_pages: AtomicU64,
     skipped_live_batches: AtomicU64,
     skipped_live_events: AtomicU64,
 }
 
-/// Content-free aggregate counters for the local search-indexing policy (#2780).
+#[cfg(feature = "experimental-search")]
+#[derive(Debug, Default)]
+struct SearchIndexingState {
+    block_all: bool,
+    disabled_rooms: HashSet<OwnedRoomId>,
+}
+
+/// What the policy says about one room at one moment.
+#[cfg(feature = "experimental-search")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RoomSearchIndexing {
+    /// New content is indexed.
+    Allowed,
+    /// The room is disabled by name: its deferred messages may be dropped.
+    Excluded,
+    /// The hold is active: nothing is indexed and every queue is kept.
+    Held,
+}
+
+/// Content-free aggregate counters for the local search-indexing policy
+/// (#2780).
 #[cfg(feature = "experimental-search")]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SearchIndexingPolicyDiagnostics {
@@ -493,31 +513,23 @@ pub struct SearchIndexingPolicyDiagnostics {
 impl SearchIndexingPolicy {
     /// Replace the disabled-room set and clear the conservative startup hold.
     pub fn set_disabled_rooms(&self, rooms: impl IntoIterator<Item = OwnedRoomId>) {
-        let rooms: HashSet<OwnedRoomId> = rooms.into_iter().collect();
-        *self.disabled_rooms.write().unwrap_or_else(|e| e.into_inner()) = rooms;
-        self.excluded_rooms.store(
-            self.disabled_rooms.read().unwrap_or_else(|e| e.into_inner()).len() as u64,
-            Ordering::Relaxed,
-        );
-        // Install the new room set before releasing the hold, so a concurrent
-        // writer can never observe an unheld empty set.
-        self.block_all.store(false, Ordering::Release);
+        let disabled_rooms = rooms.into_iter().collect();
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) =
+            SearchIndexingState { block_all: false, disabled_rooms };
     }
 
     /// Hold all new searchable content until the joined Space graph is known.
     pub fn set_block_all(&self, block: bool) {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.block_all = block;
         if block {
-            self.block_all.store(true, Ordering::Release);
-            self.excluded_rooms.store(0, Ordering::Relaxed);
-            self.disabled_rooms.write().unwrap_or_else(|e| e.into_inner()).clear();
-        } else {
-            self.block_all.store(false, Ordering::Release);
+            state.disabled_rooms.clear();
         }
     }
 
     /// Whether the conservative startup hold is active.
     pub fn is_block_all(&self) -> bool {
-        self.block_all.load(Ordering::Acquire)
+        self.state.read().unwrap_or_else(|e| e.into_inner()).block_all
     }
 
     /// Remember that live or deferred work was skipped while the startup hold
@@ -526,23 +538,28 @@ impl SearchIndexingPolicy {
         self.blocked_work.store(true, Ordering::Release);
     }
 
-    /// Take and clear whether work was skipped while the startup hold was active.
+    /// Take and clear whether work was skipped while the startup hold was
+    /// active.
     pub fn take_blocked_work(&self) -> bool {
         self.blocked_work.swap(false, Ordering::AcqRel)
     }
 
     /// Whether new searchable content may be indexed for `room_id`.
     pub fn allows_room(&self, room_id: &RoomId) -> bool {
-        if self.block_all.load(Ordering::Acquire) {
-            return false;
-        }
-        !self.disabled_rooms.read().unwrap_or_else(|e| e.into_inner()).contains(room_id)
+        self.room(room_id) == RoomSearchIndexing::Allowed
     }
 
-    /// Whether `room_id` is disabled by name, so its deferred messages may be
-    /// dropped. A hold disables no room by name: it keeps every queue.
-    pub(crate) fn disables_room(&self, room_id: &RoomId) -> bool {
-        self.disabled_rooms.read().unwrap_or_else(|e| e.into_inner()).contains(room_id)
+    /// Classify `room_id` from one snapshot of the policy. A caller that acts
+    /// on more than one answer must ask once and keep the result.
+    pub(crate) fn room(&self, room_id: &RoomId) -> RoomSearchIndexing {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if state.block_all {
+            RoomSearchIndexing::Held
+        } else if state.disabled_rooms.contains(room_id) {
+            RoomSearchIndexing::Excluded
+        } else {
+            RoomSearchIndexing::Allowed
+        }
     }
 
     /// Count one crawl page whose new content was rejected by this policy.
@@ -559,7 +576,12 @@ impl SearchIndexingPolicy {
     /// Snapshot the content-free policy counters.
     pub fn diagnostics(&self) -> SearchIndexingPolicyDiagnostics {
         SearchIndexingPolicyDiagnostics {
-            excluded_rooms: self.excluded_rooms.load(Ordering::Relaxed),
+            excluded_rooms: self
+                .state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .disabled_rooms
+                .len() as u64,
             rejected_crawl_pages: self.rejected_crawl_pages.load(Ordering::Relaxed),
             skipped_live_batches: self.skipped_live_batches.load(Ordering::Relaxed),
             skipped_live_events: self.skipped_live_events.load(Ordering::Relaxed),
@@ -1762,5 +1784,85 @@ mod tests {
 
         // Creating room B's caches again works.
         event_cache.room(room_id_b).await.unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "experimental-search"))]
+mod search_indexing_policy_tests {
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use ruma::room_id;
+
+    use super::{RoomSearchIndexing, SearchIndexingPolicy};
+
+    #[test]
+    fn a_hold_is_never_an_exclusion() {
+        let policy = SearchIndexingPolicy::default();
+        let excluded = room_id!("!excluded:example.invalid");
+        let other = room_id!("!other:example.invalid");
+        assert_eq!(policy.room(excluded), RoomSearchIndexing::Allowed);
+
+        policy.set_disabled_rooms([excluded.to_owned()]);
+        assert_eq!(policy.room(excluded), RoomSearchIndexing::Excluded);
+        assert_eq!(policy.room(other), RoomSearchIndexing::Allowed);
+        assert_eq!(policy.diagnostics().excluded_rooms, 1);
+
+        policy.set_block_all(true);
+        assert_eq!(policy.room(excluded), RoomSearchIndexing::Held);
+        assert_eq!(policy.room(other), RoomSearchIndexing::Held);
+        assert_eq!(policy.diagnostics().excluded_rooms, 0);
+
+        policy.set_disabled_rooms([excluded.to_owned()]);
+        assert_eq!(policy.room(excluded), RoomSearchIndexing::Excluded);
+        assert_eq!(policy.room(other), RoomSearchIndexing::Allowed);
+    }
+
+    /// Both transitions between an exclusion and the hold, observed while they
+    /// happen: once the hold is visible the room is held, and as long as the
+    /// room is not yet released from the hold it is not excluded.
+    #[test]
+    fn a_policy_transition_never_shows_an_exclusion_under_a_hold() {
+        const ROUNDS: usize = 5_000;
+        let policy = SearchIndexingPolicy::default();
+        let room = room_id!("!transition:example.invalid");
+        let round = Barrier::new(2);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // Readers that keep the writer waiting for the lock widen the time
+            // between two separate updates.
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        let _ = policy.room(room);
+                    }
+                });
+            }
+            let writer = scope.spawn(|| {
+                for _ in 0..ROUNDS {
+                    policy.set_disabled_rooms([room.to_owned()]);
+                    round.wait();
+                    policy.set_block_all(true);
+                    round.wait();
+                    policy.set_disabled_rooms([room.to_owned()]);
+                    round.wait();
+                }
+            });
+            let mut torn = 0;
+            for _ in 0..ROUNDS {
+                round.wait();
+                while !policy.is_block_all() {}
+                torn += usize::from(policy.room(room) != RoomSearchIndexing::Held);
+                round.wait();
+                while policy.room(room) != RoomSearchIndexing::Excluded {}
+                torn += usize::from(policy.is_block_all());
+                round.wait();
+            }
+            writer.join().unwrap();
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(torn, 0, "an exclusion was visible while the hold was active");
+        });
     }
 }
