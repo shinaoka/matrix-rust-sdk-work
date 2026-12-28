@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modified for the Koushi desktop fork (#2783 position-bounded persisted chunk
+// reads); see docs/upstream/matrix-rust-sdk-feedback.md in the Koushi
+// repository.
+
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     sync::{Arc, RwLock as StdRwLock},
@@ -192,6 +196,29 @@ impl EventCacheStore for MemoryStore {
             .events
             .load_previous_chunk(linked_chunk_id, before_chunk_identifier)
             .map_err(|err| EventCacheStoreError::InvalidData { details: err })
+    }
+
+    async fn load_chunk_events_before_position(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_id: ChunkIdentifier,
+        before_position: u64,
+    ) -> Result<Option<RawChunk<Event, Gap>>, Self::Error> {
+        let inner = self.inner.read().unwrap();
+        inner
+            .events
+            .load_chunk_before_position(linked_chunk_id, chunk_id, before_position)
+            .map_err(|err| EventCacheStoreError::InvalidData { details: err })
+    }
+
+    async fn chunk_has_events_after_position(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_id: ChunkIdentifier,
+        after_position: u64,
+    ) -> Result<bool, Self::Error> {
+        let inner = self.inner.read().unwrap();
+        Ok(inner.events.chunk_has_events_after_position(linked_chunk_id, chunk_id, after_position))
     }
 
     async fn load_thread_info(

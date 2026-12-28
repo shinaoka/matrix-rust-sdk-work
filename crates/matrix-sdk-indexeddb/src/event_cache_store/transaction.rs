@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License
 
+// Modified for the Koushi desktop fork (#2783 position-bounded persisted chunk
+// reads); see docs/upstream/matrix-rust-sdk-feedback.md in the Koushi
+// repository.
+
 use std::{collections::HashSet, ops::Deref};
 
 use indexed_db_futures::transaction as inner;
@@ -219,18 +223,45 @@ impl<'a> IndexeddbEventCacheStoreTransaction<'a> {
         linked_chunk_id: LinkedChunkId<'_>,
         chunk_id: ChunkIdentifier,
     ) -> Result<Option<RawChunk<RawEvent, RawGap>>, TransactionError> {
+        self.load_chunk_by_id_with_position_bound(linked_chunk_id, chunk_id, None).await
+    }
+
+    /// Load one chunk with only event items whose persisted position is
+    /// strictly less than `before_position`.
+    pub async fn load_chunk_by_id_before_position(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_id: ChunkIdentifier,
+        before_position: u64,
+    ) -> Result<Option<RawChunk<RawEvent, RawGap>>, TransactionError> {
+        self.load_chunk_by_id_with_position_bound(linked_chunk_id, chunk_id, Some(before_position))
+            .await
+    }
+
+    async fn load_chunk_by_id_with_position_bound(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_id: ChunkIdentifier,
+        before_position: Option<u64>,
+    ) -> Result<Option<RawChunk<RawEvent, RawGap>>, TransactionError> {
         if let Some(chunk) = self.get_chunk_by_id(linked_chunk_id, chunk_id).await? {
             let content = match chunk.chunk_type {
                 ChunkType::Event => {
-                    let events = self
-                        .get_events_by_chunk(
-                            linked_chunk_id,
-                            ChunkIdentifier::new(chunk.identifier),
-                        )
-                        .await?
-                        .into_iter()
-                        .map(RawEvent::from)
-                        .collect();
+                    let chunk_id = ChunkIdentifier::new(chunk.identifier);
+                    let events = match before_position {
+                        Some(before_position) => {
+                            self.get_events_by_chunk_before_position(
+                                linked_chunk_id,
+                                chunk_id,
+                                before_position,
+                            )
+                            .await?
+                        }
+                        None => self.get_events_by_chunk(linked_chunk_id, chunk_id).await?,
+                    }
+                    .into_iter()
+                    .map(RawEvent::from)
+                    .collect();
                     ChunkContent::Items(events)
                 }
                 ChunkType::Gap => {
@@ -389,6 +420,53 @@ impl<'a> IndexeddbEventCacheStoreTransaction<'a> {
             self.serializer().inner(),
         );
         self.get_items_by_key::<Event, IndexedEventPositionKey>(range).await
+    }
+
+    /// Query IndexedDB for events in the given chunk whose persisted position
+    /// is strictly less than `before_position`.
+    pub async fn get_events_by_chunk_before_position(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_id: ChunkIdentifier,
+        before_position: u64,
+    ) -> Result<Vec<Event>, TransactionError> {
+        let Some(upper_index) = before_position.checked_sub(1) else {
+            return Ok(Vec::new());
+        };
+        let upper_index = usize::try_from(upper_index).unwrap_or(usize::MAX);
+        let lower = (linked_chunk_id, Position { chunk_identifier: chunk_id.index(), index: 0 });
+        let upper =
+            (linked_chunk_id, Position { chunk_identifier: chunk_id.index(), index: upper_index });
+        let range = IndexedKeyRange::Bound(lower, upper)
+            .encoded::<Event, IndexedEventPositionKey>(self.serializer().inner());
+        self.get_items_by_key::<Event, IndexedEventPositionKey>(range).await
+    }
+
+    /// Whether the chunk has an event whose persisted position is strictly
+    /// greater than `after_position`.
+    pub async fn chunk_has_events_after_position(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_id: ChunkIdentifier,
+        after_position: u64,
+    ) -> Result<bool, TransactionError> {
+        let Some(lower_index) = after_position.checked_add(1) else {
+            return Ok(false);
+        };
+        let lower_index = usize::try_from(lower_index).unwrap_or(usize::MAX);
+        let upper = <IndexedEventPositionKey as IndexedPrefixKeyComponentBounds<
+            '_,
+            Event,
+            (LinkedChunkId<'_>, ChunkIdentifier),
+        >>::upper_key_components_with_prefix((linked_chunk_id, chunk_id));
+        if lower_index > upper.1.index {
+            return Ok(false);
+        }
+        let lower =
+            (linked_chunk_id, Position { chunk_identifier: chunk_id.index(), index: lower_index });
+        let range = IndexedKeyRange::Bound(lower, upper)
+            .encoded::<Event, IndexedEventPositionKey>(self.serializer().inner());
+        Ok(self.get_items_count_by_key::<Event, IndexedEventPositionKey>(range).await? > 0)
     }
 
     /// Query IndexedDB for number of events in the given chunk matching the

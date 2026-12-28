@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modified for the Koushi desktop fork (#2783 position-bounded persisted chunk
+// reads); see docs/upstream/matrix-rust-sdk-feedback.md in the Koushi
+// repository.
+
 //! A [`MemoryStore`] whose writes can be blocked or made to fail, for tests.
 
 use std::{
@@ -223,6 +227,26 @@ impl EventCacheStore for ControlledMemoryStore {
         before_chunk_identifier: ChunkIdentifier,
     ) -> Result<Option<RawChunk<Event, Gap>>, Self::Error> {
         self.inner.load_previous_chunk(linked_chunk_id, before_chunk_identifier).await
+    }
+
+    async fn load_chunk_events_before_position(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_id: ChunkIdentifier,
+        before_position: u64,
+    ) -> Result<Option<RawChunk<Event, Gap>>, Self::Error> {
+        self.inner
+            .load_chunk_events_before_position(linked_chunk_id, chunk_id, before_position)
+            .await
+    }
+
+    async fn chunk_has_events_after_position(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_id: ChunkIdentifier,
+        after_position: u64,
+    ) -> Result<bool, Self::Error> {
+        self.inner.chunk_has_events_after_position(linked_chunk_id, chunk_id, after_position).await
     }
 
     async fn load_thread_info(

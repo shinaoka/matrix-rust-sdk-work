@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modified for the Koushi desktop fork (#2783 position-bounded persisted chunk
+// reads); see docs/upstream/matrix-rust-sdk-feedback.md in the Koushi
+// repository.
+
 //! Trait and macro of integration tests for `EventCacheStore` implementations.
 
 use std::{
@@ -241,6 +245,9 @@ pub trait EventCacheStoreIntegrationTests {
 
     /// Test loading the previous chunk in a linked chunk from the store.
     async fn test_load_previous_chunk(&self);
+
+    /// Test loading only items strictly before a persisted chunk position.
+    async fn test_load_chunk_events_before_position(&self);
 
     /// Test loading a linked chunk incrementally (chunk by chunk) from the
     /// store.
@@ -883,6 +890,113 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         .unwrap();
 
         self.load_last_chunk(linked_chunk_id).await.unwrap_err();
+    }
+
+    async fn test_load_chunk_events_before_position(&self) {
+        let room_id = room_id!("!before-position:matrix.org");
+        let linked_chunk_id = LinkedChunkId::Room(room_id);
+        let c0 = CId::new(0);
+        let c1 = CId::new(1);
+        let c2 = CId::new(2);
+        self.handle_linked_chunk_updates(
+            linked_chunk_id,
+            vec![
+                Update::NewItemsChunk { previous: None, new: c0, next: None },
+                Update::PushItems {
+                    at: Position::new(c0, 0),
+                    items: vec![
+                        make_test_event_with_event_id(room_id, "old0", Some(event_id!("$old0"))),
+                        make_test_event_with_event_id(room_id, "old1", Some(event_id!("$old1"))),
+                        make_test_event_with_event_id(room_id, "old2", Some(event_id!("$old2"))),
+                    ],
+                },
+                Update::NewItemsChunk { previous: Some(c0), new: c1, next: None },
+                // Sparse stored positions 5..=8.
+                Update::PushItems {
+                    at: Position::new(c1, 5),
+                    items: vec![
+                        make_test_event_with_event_id(room_id, "p5", Some(event_id!("$p5"))),
+                        make_test_event_with_event_id(room_id, "p6", Some(event_id!("$p6"))),
+                        make_test_event_with_event_id(room_id, "p7", Some(event_id!("$p7"))),
+                        make_test_event_with_event_id(room_id, "p8", Some(event_id!("$p8"))),
+                    ],
+                },
+                Update::NewGapChunk {
+                    previous: Some(c1),
+                    new: c2,
+                    next: None,
+                    gap: Gap { token: "gap-token".to_owned() },
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        let ids = |chunk: RawChunk<TimelineEvent, Gap>| match chunk.content {
+            ChunkContent::Items(items) => items
+                .iter()
+                .filter_map(|event| event.event_id().map(ToString::to_string))
+                .collect::<Vec<_>>(),
+            ChunkContent::Gap(_) => Vec::new(),
+        };
+
+        let chunk = self
+            .load_chunk_events_before_position(linked_chunk_id, c1, 7)
+            .await
+            .unwrap()
+            .expect("chunk exists");
+        assert_eq!(chunk.identifier, c1);
+        assert_eq!(chunk.previous, Some(c0));
+        assert_eq!(chunk.next, Some(c2));
+        assert_eq!(ids(chunk), ["$p5", "$p6"]);
+
+        let empty = self
+            .load_chunk_events_before_position(linked_chunk_id, c1, 5)
+            .await
+            .unwrap()
+            .expect("chunk exists");
+        assert!(ids(empty).is_empty(), "no stored position is below 5");
+
+        let all = self
+            .load_chunk_events_before_position(linked_chunk_id, c1, 9)
+            .await
+            .unwrap()
+            .expect("chunk exists");
+        assert_eq!(ids(all), ["$p5", "$p6", "$p7", "$p8"]);
+
+        assert!(
+            self.load_chunk_events_before_position(linked_chunk_id, CId::new(99), 7)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let gap = self
+            .load_chunk_events_before_position(linked_chunk_id, c2, 0)
+            .await
+            .unwrap()
+            .expect("gap chunk exists");
+        match gap.content {
+            ChunkContent::Gap(gap) => assert_eq!(gap.token, "gap-token"),
+            ChunkContent::Items(_) => panic!("expected a gap chunk"),
+        }
+
+        assert!(
+            self.chunk_has_events_after_position(linked_chunk_id, c1, 4).await.unwrap(),
+            "stored position 5 is after 4"
+        );
+        assert!(
+            self.chunk_has_events_after_position(linked_chunk_id, c1, 7).await.unwrap(),
+            "stored position 8 is after 7"
+        );
+        assert!(
+            !self.chunk_has_events_after_position(linked_chunk_id, c1, 8).await.unwrap(),
+            "no stored position is after 8"
+        );
+        assert!(
+            !self.chunk_has_events_after_position(linked_chunk_id, c2, 0).await.unwrap(),
+            "gap chunks have no event rows"
+        );
     }
 
     async fn test_load_previous_chunk(&self) {
@@ -3143,6 +3257,13 @@ macro_rules! event_cache_store_integration_tests {
                 let event_cache_store =
                     get_event_cache_store().await.unwrap().into_event_cache_store();
                 event_cache_store.test_load_previous_chunk().await;
+            }
+
+            #[async_test]
+            async fn test_load_chunk_events_before_position() {
+                let event_cache_store =
+                    get_event_cache_store().await.unwrap().into_event_cache_store();
+                event_cache_store.test_load_chunk_events_before_position().await;
             }
 
             #[async_test]
