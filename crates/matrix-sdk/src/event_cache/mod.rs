@@ -469,6 +469,12 @@ pub struct SearchIndexingPolicy {
     /// One lock for the hold and the disabled rooms, so no reader can combine
     /// the hold of one policy with the rooms of another.
     state: StdRwLock<SearchIndexingState>,
+    /// Held while `state` changes, and by the search worker from its last look
+    /// at a room until it has acknowledged that room's deferred messages.
+    ///
+    /// A leaf lock for whoever changes the policy. The worker takes it after
+    /// the index writer lock and before the event cache store lock.
+    acknowledgement: tokio::sync::Mutex<()>,
     blocked_work: AtomicBool,
     rejected_crawl_pages: AtomicU64,
     skipped_live_batches: AtomicU64,
@@ -511,20 +517,41 @@ pub struct SearchIndexingPolicyDiagnostics {
 
 #[cfg(feature = "experimental-search")]
 impl SearchIndexingPolicy {
+    /// A policy without disabled rooms, held from the start if `block_all`.
+    pub(crate) fn new(block_all: bool) -> Self {
+        Self {
+            state: StdRwLock::new(SearchIndexingState { block_all, ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
     /// Replace the disabled-room set and clear the conservative startup hold.
-    pub fn set_disabled_rooms(&self, rooms: impl IntoIterator<Item = OwnedRoomId>) {
+    ///
+    /// Waits for an acknowledgement in progress, like [`Self::set_block_all`].
+    pub async fn set_disabled_rooms(&self, rooms: impl IntoIterator<Item = OwnedRoomId>) {
         let disabled_rooms = rooms.into_iter().collect();
+        let _acknowledgement = self.acknowledgement.lock().await;
         *self.state.write().unwrap_or_else(|e| e.into_inner()) =
             SearchIndexingState { block_all: false, disabled_rooms };
     }
 
     /// Hold all new searchable content until the joined Space graph is known.
-    pub fn set_block_all(&self, block: bool) {
+    ///
+    /// Waits for an acknowledgement in progress. Once this returns, no deferred
+    /// message is acknowledged until the hold is cleared.
+    pub async fn set_block_all(&self, block: bool) {
+        let _acknowledgement = self.acknowledgement.lock().await;
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         state.block_all = block;
         if block {
             state.disabled_rooms.clear();
         }
+    }
+
+    /// Keep the policy as it is until the guard is dropped, so that what
+    /// [`Self::room`] says still applies when the caller acts on it.
+    pub(crate) async fn pin(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.acknowledgement.lock().await
     }
 
     /// Whether the conservative startup hold is active.
@@ -1794,9 +1821,42 @@ mod search_indexing_policy_tests {
         atomic::{AtomicBool, Ordering},
     };
 
+    use futures_executor::block_on;
+    use futures_util::FutureExt as _;
     use ruma::room_id;
 
     use super::{RoomSearchIndexing, SearchIndexingPolicy};
+
+    #[test]
+    fn a_policy_can_be_held_from_the_start() {
+        let room = room_id!("!room:example.invalid");
+        assert_eq!(SearchIndexingPolicy::new(true).room(room), RoomSearchIndexing::Held);
+        assert_eq!(SearchIndexingPolicy::new(false).room(room), RoomSearchIndexing::Allowed);
+    }
+
+    /// What the worker read under the pin stays true until it drops the pin.
+    #[test]
+    fn a_pinned_policy_does_not_change() {
+        let policy = SearchIndexingPolicy::default();
+        let room = room_id!("!pinned:example.invalid");
+        policy.set_disabled_rooms([room.to_owned()]).now_or_never().unwrap();
+
+        let pin = policy.pin().now_or_never().unwrap();
+        let mut hold = Box::pin(policy.set_block_all(true));
+        assert!(hold.as_mut().now_or_never().is_none());
+        assert_eq!(policy.room(room), RoomSearchIndexing::Excluded);
+        drop(pin);
+        hold.now_or_never().unwrap();
+        assert_eq!(policy.room(room), RoomSearchIndexing::Held);
+
+        let pin = policy.pin().now_or_never().unwrap();
+        let mut release = Box::pin(policy.set_disabled_rooms([]));
+        assert!(release.as_mut().now_or_never().is_none());
+        assert_eq!(policy.room(room), RoomSearchIndexing::Held);
+        drop(pin);
+        release.now_or_never().unwrap();
+        assert_eq!(policy.room(room), RoomSearchIndexing::Allowed);
+    }
 
     #[test]
     fn a_hold_is_never_an_exclusion() {
@@ -1805,17 +1865,17 @@ mod search_indexing_policy_tests {
         let other = room_id!("!other:example.invalid");
         assert_eq!(policy.room(excluded), RoomSearchIndexing::Allowed);
 
-        policy.set_disabled_rooms([excluded.to_owned()]);
+        block_on(policy.set_disabled_rooms([excluded.to_owned()]));
         assert_eq!(policy.room(excluded), RoomSearchIndexing::Excluded);
         assert_eq!(policy.room(other), RoomSearchIndexing::Allowed);
         assert_eq!(policy.diagnostics().excluded_rooms, 1);
 
-        policy.set_block_all(true);
+        block_on(policy.set_block_all(true));
         assert_eq!(policy.room(excluded), RoomSearchIndexing::Held);
         assert_eq!(policy.room(other), RoomSearchIndexing::Held);
         assert_eq!(policy.diagnostics().excluded_rooms, 0);
 
-        policy.set_disabled_rooms([excluded.to_owned()]);
+        block_on(policy.set_disabled_rooms([excluded.to_owned()]));
         assert_eq!(policy.room(excluded), RoomSearchIndexing::Excluded);
         assert_eq!(policy.room(other), RoomSearchIndexing::Allowed);
     }
@@ -1842,11 +1902,11 @@ mod search_indexing_policy_tests {
             }
             let writer = scope.spawn(|| {
                 for _ in 0..ROUNDS {
-                    policy.set_disabled_rooms([room.to_owned()]);
+                    block_on(policy.set_disabled_rooms([room.to_owned()]));
                     round.wait();
-                    policy.set_block_all(true);
+                    block_on(policy.set_block_all(true));
                     round.wait();
-                    policy.set_disabled_rooms([room.to_owned()]);
+                    block_on(policy.set_disabled_rooms([room.to_owned()]));
                     round.wait();
                 }
             });

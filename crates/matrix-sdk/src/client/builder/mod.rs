@@ -830,13 +830,7 @@ impl ClientBuilder {
             #[cfg(feature = "experimental-search")]
             search_index,
             #[cfg(feature = "experimental-search")]
-            {
-                let policy = Arc::new(crate::event_cache::SearchIndexingPolicy::default());
-                if self.search_indexing_block_all {
-                    policy.set_block_all(true);
-                }
-                policy
-            },
+            Arc::new(crate::event_cache::SearchIndexingPolicy::new(self.search_indexing_block_all)),
             thread_subscriptions_catchup,
             self.media_fetcher.clone(),
         )

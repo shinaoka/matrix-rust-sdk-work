@@ -495,16 +495,17 @@ pub(super) async fn search_indexing_task(
 
 /// Commit a batch under the search-index writer lock.
 ///
-/// Returns that lock when the batch is settled. The caller acknowledges the
-/// batch before it releases the lock, so a policy update fenced on the lock
-/// never sees a batch settled under the previous policy that is still queued.
-/// `None` means that the batch must stay queued.
+/// Returns that lock, and how the room was classified for the commit, when the
+/// batch is settled. The caller acknowledges the batch before it releases the
+/// lock, so a policy update fenced on the lock never sees a batch settled under
+/// the previous policy that is still queued. `None` means that the batch must
+/// stay queued.
 #[cfg(feature = "experimental-search")]
 async fn index_live_events<'a>(
     client: &'a crate::Client,
     room_id: &RoomId,
     events: Vec<matrix_sdk_base::event_cache::Event>,
-) -> Option<SearchIndexGuard<'a>> {
+) -> Option<(SearchIndexGuard<'a>, RoomSearchIndexing)> {
     let event_cache = client.event_cache()?;
     let room = client.get_room(room_id)?;
     let (room_cache, _drop_handles) = event_cache.room(room_id).await.ok()?;
@@ -518,7 +519,8 @@ async fn index_live_events<'a>(
     let mut guard = client.search_index().lock().await;
     // Classify again under the writer lock so a policy update fenced on the
     // same lock cannot race a commit that checked before it.
-    let allow_new_content = match policy.room(room_id) {
+    let classified = policy.room(room_id);
+    let allow_new_content = match classified {
         RoomSearchIndexing::Allowed => true,
         RoomSearchIndexing::Excluded => false,
         RoomSearchIndexing::Held => {
@@ -552,7 +554,41 @@ async fn index_live_events<'a>(
         warn!("Failed to commit a live search batch");
         return None;
     }
-    Some(guard)
+    Some((guard, classified))
+}
+
+/// Acknowledge the deferred messages of a room up to `through`, and return how
+/// many that removed. `None` means that they stay queued.
+///
+/// `settled_as` is how the room was classified when the caller settled them.
+/// The policy may have changed since, so the room is classified once more, and
+/// the policy cannot change between that and the end of the acknowledgement: no
+/// message is acknowledged under a hold, and none that was left out of the
+/// index is acknowledged once its room is allowed again.
+#[cfg(feature = "experimental-search")]
+async fn acknowledge_deferred_search(
+    client: &crate::Client,
+    _index: &SearchIndexGuard<'_>,
+    room_id: &RoomId,
+    through: i64,
+    settled_as: RoomSearchIndexing,
+) -> super::Result<Option<u64>> {
+    use matrix_sdk_base::event_cache::store::EventCacheStoreLockState;
+
+    let policy = client.search_indexing_policy();
+    let _pin = policy.pin().await;
+    match (policy.room(room_id), settled_as) {
+        (RoomSearchIndexing::Held, _) => {
+            policy.mark_blocked_work();
+            return Ok(None);
+        }
+        (RoomSearchIndexing::Allowed, RoomSearchIndexing::Allowed)
+        | (RoomSearchIndexing::Excluded, _) => {}
+        (RoomSearchIndexing::Allowed, _) => return Ok(None),
+    }
+    let (EventCacheStoreLockState::Clean(store) | EventCacheStoreLockState::Dirty(store)) =
+        client.event_cache_store().lock().await?;
+    Ok(Some(store.acknowledge_deferred_search(room_id, through).await?))
 }
 
 #[cfg(feature = "experimental-search")]
@@ -596,20 +632,18 @@ async fn drain_due_search_rooms(
                 // up after the room is enabled again (#2780). The writer lock
                 // orders the drop with policy updates; a room that is no longer
                 // excluded once it is taken keeps its queue for the next pass.
-                let _guard = client.search_index().lock().await;
-                match indexing_policy.room(&pending.room_id) {
-                    RoomSearchIndexing::Excluded => {}
-                    RoomSearchIndexing::Held => {
-                        indexing_policy.mark_blocked_work();
-                        continue;
-                    }
-                    RoomSearchIndexing::Allowed => continue,
+                let guard = client.search_index().lock().await;
+                if let Some(dropped) = acknowledge_deferred_search(
+                    client,
+                    &guard,
+                    &pending.room_id,
+                    pending.through,
+                    RoomSearchIndexing::Excluded,
+                )
+                .await?
+                {
+                    indexing_policy.record_skipped_live_batch(dropped);
                 }
-                let (EventCacheStoreLockState::Clean(store)
-                | EventCacheStoreLockState::Dirty(store)) = store_lock.lock().await?;
-                let dropped =
-                    store.acknowledge_deferred_search(&pending.room_id, pending.through).await?;
-                indexing_policy.record_skipped_live_batch(dropped);
                 continue;
             }
         }
@@ -632,14 +666,20 @@ async fn drain_due_search_rooms(
                     .await?
             };
             let Some(page) = page else { break };
-            let Some(_guard) = index_live_events(client, &pending.room_id, page.events).await
+            let Some((guard, settled_as)) =
+                index_live_events(client, &pending.room_id, page.events).await
             else {
                 break;
             };
-            let (EventCacheStoreLockState::Clean(store) | EventCacheStoreLockState::Dirty(store)) =
-                store_lock.lock().await?;
-            store.acknowledge_deferred_search(&pending.room_id, page.through).await?;
-            if page.through == pending.through {
+            let acknowledged = acknowledge_deferred_search(
+                client,
+                &guard,
+                &pending.room_id,
+                page.through,
+                settled_as,
+            )
+            .await?;
+            if acknowledged.is_none() || page.through == pending.through {
                 break;
             }
         }
