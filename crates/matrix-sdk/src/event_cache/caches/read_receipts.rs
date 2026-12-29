@@ -366,16 +366,20 @@ impl<'cache> RoomReadReceiptEventFilter<'cache> {
             let mut loaded_ids = HashSet::new();
             let mut related_ids = HashSet::new();
             for (_, event) in events.events() {
-                if let Some(id) = event.event_id() {
+                let id = event.event_id();
+                if let Some(id) = id {
                     loaded_ids.insert(id.to_owned());
-                    if extract_thread_root(event.raw()).is_some() {
-                        thread_reply_ids.insert(id.to_owned());
-                    }
                 }
-                if let Some((relation, target)) = extract_relation(event.raw())
-                    && relation != RelationType::Thread
-                {
-                    related_ids.insert(target);
+                match extract_relation(event.raw()) {
+                    Some((RelationType::Thread, _)) => {
+                        if let Some(id) = id {
+                            thread_reply_ids.insert(id.to_owned());
+                        }
+                    }
+                    Some((_, target)) => {
+                        related_ids.insert(target);
+                    }
+                    None => {}
                 }
             }
             // A reply can have left the in-memory window while its edit
@@ -405,14 +409,14 @@ impl<'cache> EventFilter for RoomReadReceiptEventFilter<'cache> {
         if !self.with_threading_support {
             return true;
         }
-        if extract_thread_root(event.raw()).is_some() {
-            return false;
-        }
         // Edits/reactions to replies belong to their thread too. Unknown
         // targets stay in the room; an unresolved relation is not proof
         // of thread scope.
-        !extract_relation(event.raw())
-            .is_some_and(|(_, target)| self.thread_reply_ids.contains(&target))
+        match extract_relation(event.raw()) {
+            Some((RelationType::Thread, _)) => false,
+            Some((_, target)) => !self.thread_reply_ids.contains(&target),
+            None => true,
+        }
     }
 
     fn receipt_thread_matches(&self, receipt_thread: &ReceiptThread) -> bool {
