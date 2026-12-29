@@ -369,6 +369,50 @@ impl<Item, Gap> UpdatesInner<Item, Gap> {
     }
 }
 
+/// A reader of the updates of a [`LinkedChunk`], which borrows them instead of
+/// cloning them.
+///
+/// It sees every change of the in-memory content, including the chunks loaded
+/// or unloaded lazily, which are not forwarded to the store. The updates it has
+/// not read yet stay in memory: it must be read as regularly as the others.
+///
+/// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+///
+/// [`LinkedChunk`]: super::LinkedChunk
+#[derive(Debug)]
+pub struct UpdateReader<Item, Gap> {
+    /// Strong reference to [`UpdatesInner`].
+    updates: Arc<RwLock<UpdatesInner<Item, Gap>>>,
+
+    /// The token to read the updates.
+    token: ReaderToken,
+}
+
+impl<Item, Gap> UpdateReader<Item, Gap> {
+    /// Create a reader that starts after the updates emitted so far.
+    pub(super) fn new(updates: &mut ObservableUpdates<Item, Gap>) -> Self {
+        let token = updates.new_reader_token();
+        let mut this = Self { updates: updates.inner.clone(), token };
+        this.read(|_| ());
+
+        this
+    }
+
+    /// Read the new updates. An update is never read twice.
+    pub fn read<R>(&mut self, read: impl FnOnce(&[Update<Item, Gap>]) -> R) -> R {
+        read(self.updates.write().unwrap().take_with_token(self.token))
+    }
+}
+
+impl<Item, Gap> Drop for UpdateReader<Item, Gap> {
+    fn drop(&mut self) {
+        // Otherwise the updates would wait for this reader forever.
+        if let Ok(mut updates) = self.updates.write() {
+            updates.last_index_per_reader.remove(&self.token);
+        }
+    }
+}
+
 /// A subscriber to [`ObservableUpdates`]. It is helpful to receive updates via
 /// a [`Stream`].
 #[derive(Debug)]

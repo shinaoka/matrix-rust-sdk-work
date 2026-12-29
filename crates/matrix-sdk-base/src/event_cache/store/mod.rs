@@ -31,6 +31,7 @@ mod controlled_memory_store;
 #[macro_use]
 pub mod integration_tests;
 mod memory_store;
+mod stored_event_watch;
 mod traits;
 
 use matrix_sdk_common::{
@@ -38,12 +39,13 @@ use matrix_sdk_common::{
         CrossProcessLock, CrossProcessLockConfig, CrossProcessLockError,
         CrossProcessLockGeneration, CrossProcessLockGuard, MappedCrossProcessLockState, TryLock,
     },
-    linked_chunk::RawChunk,
+    linked_chunk::{LinkedChunkId, RawChunk, Update},
 };
 pub use matrix_sdk_store_encryption::Error as StoreEncryptionError;
-use ruma::{OwnedEventId, events::AnySyncTimelineEvent, serde::Raw};
+use ruma::{OwnedEventId, RoomId, events::AnySyncTimelineEvent, serde::Raw};
 use tracing::trace;
 
+use self::stored_event_watch::{StoredEventWatches, WrittenEvents};
 #[cfg(any(test, feature = "testing"))]
 pub use self::{
     controlled_memory_store::ControlledMemoryStore,
@@ -51,6 +53,7 @@ pub use self::{
 };
 pub use self::{
     memory_store::MemoryStore,
+    stored_event_watch::StoredEventWatch,
     traits::{
         DEFAULT_CHUNK_CAPACITY, DeferredSearchPage, DeferredSearchRoom, DynEventCacheStore,
         EventCacheStore, IntoEventCacheStore,
@@ -121,6 +124,9 @@ pub struct EventCacheStoreLock {
     ///
     /// That's the only place where the store exists.
     store: Arc<DynEventCacheStore>,
+
+    /// Who to tell about the writes made with an [`EventCacheStoreLockGuard`].
+    watches: StoredEventWatches,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -146,7 +152,7 @@ impl EventCacheStoreLock {
             "default".to_owned(),
             cross_process_lock_config,
         ));
-        Self { cross_process_lock, store }
+        Self { cross_process_lock, store, watches: StoredEventWatches::default() }
     }
 
     /// Close the store, releasing database connections and file locks.
@@ -162,7 +168,11 @@ impl EventCacheStoreLock {
     /// Acquire a spin lock (see [`CrossProcessLock::spin_lock`]).
     pub async fn lock(&self) -> Result<EventCacheStoreLockState, CrossProcessLockError> {
         Ok(self.cross_process_lock.spin_lock(None).await??.map(|cross_process_lock_guard| {
-            EventCacheStoreLockGuard { cross_process_lock_guard, store: self.store.clone() }
+            EventCacheStoreLockGuard {
+                cross_process_lock_guard,
+                store: self.store.clone(),
+                watches: self.watches.clone(),
+            }
         }))
     }
 }
@@ -183,6 +193,9 @@ pub struct EventCacheStoreLockGuard {
 
     /// A reference to the store.
     store: Arc<DynEventCacheStore>,
+
+    /// Who to tell about the writes made with this guard.
+    watches: StoredEventWatches,
 }
 
 impl EventCacheStoreLockGuard {
@@ -200,6 +213,58 @@ impl EventCacheStoreLockGuard {
     /// implementation.
     pub fn is_dirty(this: &Self) -> bool {
         this.cross_process_lock_guard.is_dirty()
+    }
+
+    /// Watch the stored events of a room, see [`StoredEventWatch`].
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub fn watch_events(&self, room_id: &RoomId) -> StoredEventWatch {
+        self.watches.create(room_id)
+    }
+}
+
+/// The methods of [`EventCacheStore`] that change the stored events.
+///
+/// They take precedence over the ones reached with [`Deref`], so that every
+/// write made with a guard is reported to the [`StoredEventWatch`]es.
+///
+/// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+impl EventCacheStoreLockGuard {
+    /// See [`EventCacheStore::handle_linked_chunk_updates`].
+    pub async fn handle_linked_chunk_updates(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        updates: Vec<Update<Event, Gap>>,
+    ) -> Result<()> {
+        let _report = self
+            .watches
+            .report(Some(linked_chunk_id.room_id()), WrittenEvents::from_updates(&updates));
+        self.store.handle_linked_chunk_updates(linked_chunk_id, updates).await
+    }
+
+    /// See [`EventCacheStore::persist_deferred_search`].
+    pub async fn persist_deferred_search(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        updates: Vec<Update<Event, Gap>>,
+        deferred: Vec<OwnedEventId>,
+    ) -> Result<()> {
+        let _report = self
+            .watches
+            .report(Some(linked_chunk_id.room_id()), WrittenEvents::from_updates(&updates));
+        self.store.persist_deferred_search(linked_chunk_id, updates, deferred).await
+    }
+
+    /// See [`EventCacheStore::save_event`].
+    pub async fn save_event(&self, room_id: &RoomId, event: Event) -> Result<()> {
+        let _report = self.watches.report(Some(room_id), WrittenEvents::from_event(&event));
+        self.store.save_event(room_id, event).await
+    }
+
+    /// See [`EventCacheStore::clear_all_events`].
+    pub async fn clear_all_events(&self, room_id: Option<&RoomId>) -> Result<()> {
+        let _report = self.watches.report(room_id, WrittenEvents::All);
+        self.store.clear_all_events(room_id).await
     }
 }
 

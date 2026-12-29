@@ -382,6 +382,34 @@ impl fmt::Debug for EventCache {
     }
 }
 
+/// Content-free, cumulative work done to keep the unread counts of the rooms
+/// (Koushi #2724). It counts operations, not time.
+///
+/// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EventCacheUnreadWork {
+    /// Events whose content was parsed: once when an event becomes resident or
+    /// is replaced, and once when it's added to partial counts.
+    pub events_parsed: u64,
+    /// Resident events whose facts were visited to select a receipt, to count
+    /// after it, or to apply the classification of a relation target.
+    pub events_visited: u64,
+    /// Relation targets looked up in the store.
+    pub target_lookups: u64,
+    /// Times the index had to start again from the resident events, because it
+    /// didn't match them anymore.
+    pub rebuilds: u64,
+}
+
+impl EventCacheUnreadWork {
+    fn add(&mut self, other: &Self) {
+        self.events_parsed += other.events_parsed;
+        self.events_visited += other.events_visited;
+        self.target_lookups += other.target_lookups;
+        self.rebuilds += other.rebuilds;
+    }
+}
+
 /// Content-free counts of one room's resident room-timeline linked chunk.
 ///
 /// Covers the in-memory linked chunk only; thread, pinned-events and
@@ -405,6 +433,8 @@ pub struct EventCacheRoomMemoryCounters {
     /// #2614: embedder work holds at least one pin on this room's resident
     /// history (it never unloads while pinned).
     pub history_pinned: bool,
+    /// #2724: work done for the unread counts since the room was opened.
+    pub unread_work: EventCacheUnreadWork,
 }
 
 /// Content-free aggregate snapshot of the event cache's resident room-timeline
@@ -454,6 +484,9 @@ pub struct EventCacheMemoryDiagnostics {
     pub history_unloads: u64,
     /// #2614: lifetime count of rehydrations from the store after an unload.
     pub history_rehydrations: u64,
+    /// #2724: work done for the unread counts of those rooms since they were
+    /// opened.
+    pub unread_work: EventCacheUnreadWork,
 }
 
 /// Local per-room search-indexing gate (#2780).

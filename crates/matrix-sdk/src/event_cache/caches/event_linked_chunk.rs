@@ -16,7 +16,7 @@ use as_variant::as_variant;
 use eyeball_im::VectorDiff;
 pub use matrix_sdk_base::event_cache::{Event, Gap};
 use matrix_sdk_base::{
-    event_cache::store::DEFAULT_CHUNK_CAPACITY,
+    event_cache::store::{DEFAULT_CHUNK_CAPACITY, EventCacheStoreLockGuard},
     linked_chunk::{
         ChunkContent, ChunkIdentifierGenerator, ChunkMetadata, OrderTracker, RawChunk,
         lazy_loader::{self, LazyLoaderError},
@@ -26,10 +26,12 @@ use matrix_sdk_common::linked_chunk::{
     AsVector, Chunk, ChunkIdentifier, Error, Iter, IterBackward, LinkedChunk,
     LinkedChunkMemoryStats, ObservableUpdates, Position,
 };
+use ruma::{RoomId, UserId};
 use tracing::{instrument, trace};
 
 #[cfg(feature = "e2e-encryption")]
 use super::super::redecryptor::MaybeResolvedEvent;
+use super::{super::EventCacheUnreadWork, read_receipts::RoomUnreadIndex};
 
 /// This type represents a linked chunk of events for a single room or thread.
 #[derive(Debug)]
@@ -44,6 +46,10 @@ pub(in crate::event_cache) struct EventLinkedChunk {
 
     /// Tracker of the events ordering in this room.
     pub order_tracker: OrderTracker<Event, Gap>,
+
+    /// What the unread counts of a room need to know about these events, if
+    /// [`Self::index_unread_events`] was called.
+    unread_index: Option<RoomUnreadIndex>,
 }
 
 impl Default for EventLinkedChunk {
@@ -75,7 +81,58 @@ impl EventLinkedChunk {
             .order_tracker(full_linked_chunk_metadata)
             .expect("`LinkedChunk` must have been built with `new_with_update_history`");
 
-        Self { chunks: linked_chunk, chunks_updates_as_vectordiffs, order_tracker }
+        Self {
+            chunks: linked_chunk,
+            chunks_updates_as_vectordiffs,
+            order_tracker,
+            unread_index: None,
+        }
+    }
+
+    /// Start maintaining a [`RoomUnreadIndex`] of these events.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub fn index_unread_events(
+        &mut self,
+        room_id: &RoomId,
+        own_user_id: &UserId,
+        with_threading_support: bool,
+        store: &EventCacheStoreLockGuard,
+    ) {
+        let reader = self
+            .chunks
+            .update_reader()
+            .expect("`LinkedChunk` must have been built with `new_with_update_history`");
+
+        self.unread_index = Some(RoomUnreadIndex::new(
+            reader,
+            chunks_with_events(&self.chunks),
+            room_id,
+            own_user_id,
+            with_threading_support,
+            store,
+        ));
+        self.update_unread_index();
+    }
+
+    /// Apply the changes of the linked chunk to the unread index.
+    fn update_unread_index(&mut self) {
+        if let Some(index) = &mut self.unread_index
+            && !index.follow_updates()
+        {
+            index.rebuild(chunks_with_events(&self.chunks));
+        }
+    }
+
+    /// Get the up-to-date unread index, if there is one.
+    pub fn unread_index(&mut self) -> Option<&mut RoomUnreadIndex> {
+        self.update_unread_index();
+        self.unread_index.as_mut()
+    }
+
+    /// The work done by the unread index.
+    pub fn unread_work(&self) -> EventCacheUnreadWork {
+        self.unread_index.as_ref().map(RoomUnreadIndex::work).unwrap_or_default()
     }
 
     /// Clear all events.
@@ -250,6 +307,9 @@ impl EventLinkedChunk {
         let updates = self.chunks_updates_as_vectordiffs.take();
 
         self.order_tracker.flush_updates(false);
+        // Don't let the updates, and the events they hold, wait for the next
+        // time the unread counts are computed.
+        self.update_unread_index();
 
         updates
     }
@@ -619,6 +679,19 @@ impl EventLinkedChunk {
             lazy_loader::insert_new_first_chunk(&mut this.chunks, raw_new_first_chunk)
         })
     }
+}
+
+/// Iterate over the chunks and their events. A gap has no events.
+fn chunks_with_events(
+    chunks: &LinkedChunk<DEFAULT_CHUNK_CAPACITY, Event, Gap>,
+) -> impl Iterator<Item = (ChunkIdentifier, &[Event])> {
+    chunks.chunks().map(|chunk| {
+        let events = match chunk.content() {
+            ChunkContent::Items(events) => events.as_slice(),
+            ChunkContent::Gap(_) => &[],
+        };
+        (chunk.identifier(), events)
+    })
 }
 
 /// Create a debug string for a [`ChunkContent`] for an event/gap pair.

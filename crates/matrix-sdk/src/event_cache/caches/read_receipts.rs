@@ -110,10 +110,9 @@ use matrix_sdk_base::{
     serde_helpers::extract_relation,
     store::DynStateStore,
 };
-use matrix_sdk_common::{
-    deserialized_responses::TimelineEvent, ring_buffer::RingBuffer,
-    serde_helpers::extract_thread_root,
-};
+#[cfg(test)]
+use matrix_sdk_common::serde_helpers::extract_thread_root;
+use matrix_sdk_common::{deserialized_responses::TimelineEvent, ring_buffer::RingBuffer};
 use ruma::{
     EventId, OwnedEventId, OwnedUserId, RoomId, UserId,
     events::{
@@ -135,7 +134,10 @@ use super::{
 };
 use crate::event_cache::caches::pagination::BackPaginationOutcome;
 
+mod room_index;
 mod unthreaded;
+pub(in crate::event_cache) use room_index::RoomUnreadIndex;
+use room_index::Totals;
 pub(super) use unthreaded::add_unthreaded_thread_boundaries;
 
 /// Number of paginations allowed per read-receipt request: the safety net for a
@@ -168,6 +170,23 @@ fn paginate_for_read_receipt(
     }
 }
 
+/// [`paginate_for_read_receipt`], when no known receipt points to a loaded
+/// event.
+fn paginate_for_missing_receipt(
+    queue: &BackPaginationQueue,
+    room_id: &RoomId,
+    read_receipts: &ReadReceipts,
+) {
+    let targets = read_receipts
+        .pending
+        .iter()
+        .cloned()
+        .chain(read_receipts.latest_active.as_ref().map(|receipt| receipt.event_id.clone()))
+        .collect::<HashSet<_>>();
+
+    paginate_for_read_receipt(queue, room_id, targets);
+}
+
 /// A stop predicate that fires as soon as a batch loads any of `targets`. With
 /// no targets it never fires, so the request runs to its batch cap.
 fn stop_on_event_ids(
@@ -186,11 +205,55 @@ fn stop_on_event_ids(
     }
 }
 
+/// What a single event adds to the counts of [`ReadReceipts`].
+#[derive(Clone, Copy, Debug, Default)]
+struct EventCounts {
+    unread: bool,
+    notification: bool,
+    mention: bool,
+}
+
+impl EventCounts {
+    fn new(event: &TimelineEvent, user_id: &UserId) -> Self {
+        let relation = extract_relation(event.raw());
+        Self::with_relation(event, user_id, relation.as_ref().map(|(relation, _)| relation))
+    }
+
+    /// Same as [`Self::new`], given the relation of the event.
+    fn with_relation(
+        event: &TimelineEvent,
+        user_id: &UserId,
+        relation: Option<&RelationType>,
+    ) -> Self {
+        // Cached push actions can predate a redaction (e.g. a "notify" for an
+        // undecryptable event). Neither the deleted event nor its redaction is
+        // a remaining notification. Keep both in the linked chunk so they can
+        // still anchor a read receipt.
+        if is_redacted(event.raw())
+            || event.raw().get_field::<MessageLikeEventType>("type").ok().flatten()
+                == Some(MessageLikeEventType::RoomRedaction)
+        {
+            return Self::default();
+        }
+
+        let actions = event.push_actions().unwrap_or_default();
+
+        Self {
+            unread: marks_as_unread(event.raw(), user_id, relation),
+            notification: actions.iter().any(|action| action.should_notify()),
+            mention: actions.iter().any(|action| action.is_highlight()),
+        }
+    }
+}
+
 trait ReadReceiptsExt {
     /// Update the [`ReadReceipts`] unread counts according to the new event.
     ///
     /// Returns whether a new event triggered a new unread/notification/mention.
     fn process_event(&mut self, event: &TimelineEvent, user_id: &UserId);
+
+    /// Add the counts of several events.
+    fn add(&mut self, totals: Totals);
 
     fn reset(&mut self);
 
@@ -213,43 +276,14 @@ impl ReadReceiptsExt for ReadReceipts {
     /// Returns whether a new event triggered a new unread/notification/mention.
     #[inline(always)]
     fn process_event(&mut self, event: &TimelineEvent, user_id: &UserId) {
-        // Cached push actions can predate a redaction. Neither the deleted
-        // event nor its redaction is a remaining notification. Keep both in
-        // the linked chunk so they can still anchor a read receipt.
-        if is_redacted(event.raw())
-            || event.raw().get_field::<MessageLikeEventType>("type").ok().flatten()
-                == Some(MessageLikeEventType::RoomRedaction)
-        {
-            return;
-        }
-        if marks_as_unread(event.raw(), user_id) {
-            self.num_unread += 1;
-        }
+        self.add(Totals::from(EventCounts::new(event, user_id)));
+    }
 
-        // A redacted event keeps the push actions it had when it arrived (e.g.
-        // a "notify" for an undecryptable event), but once redacted
-        // there's nothing left to be notified about.
-        if is_redacted(event.raw()) {
-            return;
-        }
-
-        let mut has_notify = false;
-        let mut has_mention = false;
-
-        let Some(actions) = event.push_actions() else {
-            return;
-        };
-
-        for action in actions.iter() {
-            if !has_notify && action.should_notify() {
-                self.num_notifications += 1;
-                has_notify = true;
-            }
-            if !has_mention && action.is_highlight() {
-                self.num_mentions += 1;
-                has_mention = true;
-            }
-        }
+    #[inline(always)]
+    fn add(&mut self, totals: Totals) {
+        self.num_unread += totals.unread;
+        self.num_notifications += totals.notifications;
+        self.num_mentions += totals.mentions;
     }
 
     #[inline(always)]
@@ -300,14 +334,10 @@ impl ReadReceiptsExt for ReadReceipts {
     }
 }
 
-/// A trait to filter events from a [`LinkedChunk`] that will be consumed by
-/// this module.
-pub trait EventFilter {
+/// The receipts that apply to a _timeline_.
+pub trait ReceiptScope {
     /// Room ID of the room containing all the events.
     fn room_id(&self) -> &RoomId;
-
-    /// Decide whether an event is a candidate for a read receipt.
-    fn filter(&self, event: &TimelineEvent) -> bool;
 
     /// Check whether a given [`ReceiptThread`] is valid, i.e. matches our
     /// expectation of possible `ReceiptThread` for `Self`.
@@ -321,7 +351,27 @@ pub trait EventFilter {
     ) -> Option<(OwnedEventId, Receipt)>;
 }
 
-/// Type to filter room events that are candidates for read receipts.
+/// A trait to filter events from a [`LinkedChunk`] that will be consumed by
+/// this module.
+pub trait EventFilter: ReceiptScope {
+    /// Decide whether an event is a candidate for a read receipt.
+    fn filter(&self, event: &TimelineEvent) -> bool;
+}
+
+/// The receipts that apply to a room.
+pub struct RoomReceiptScope<'cache> {
+    /// The room ID.
+    pub room_id: &'cache RoomId,
+
+    /// The state store to access stored receipt events.
+    pub state_store: &'cache DynStateStore,
+}
+
+/// Type to filter room events that are candidates for read receipts, by reading
+/// all of them.
+///
+/// This is the reference [`RoomUnreadIndex`] is compared to.
+#[cfg(test)]
 pub struct RoomReadReceiptEventFilter<'cache> {
     /// The room ID.
     room_id: &'cache RoomId,
@@ -336,25 +386,9 @@ pub struct RoomReadReceiptEventFilter<'cache> {
     thread_reply_ids: HashSet<OwnedEventId>,
 }
 
+#[cfg(test)]
 impl<'cache> RoomReadReceiptEventFilter<'cache> {
-    /// Construct a room filter using the same relation ownership as thread
-    /// routing.
-    pub async fn new(
-        room_event_cache_state: &'cache super::room::RoomEventCacheState,
-        state_store: &'cache DynStateStore,
-        event_store: &EventCacheStoreLockGuard,
-    ) -> Result<Self, crate::event_cache::EventCacheError> {
-        Self::from_events(
-            &room_event_cache_state.room_id,
-            room_event_cache_state.enabled_thread_support,
-            room_event_cache_state.room_linked_chunk(),
-            state_store,
-            event_store,
-        )
-        .await
-    }
-
-    async fn from_events(
+    pub async fn from_events(
         room_id: &'cache RoomId,
         with_threading_support: bool,
         events: &EventLinkedChunk,
@@ -395,28 +429,15 @@ impl<'cache> RoomReadReceiptEventFilter<'cache> {
         }
         Ok(Self { room_id, with_threading_support, state_store, thread_reply_ids })
     }
+
+    fn scope(&self) -> RoomReceiptScope<'cache> {
+        RoomReceiptScope { room_id: self.room_id, state_store: self.state_store }
+    }
 }
 
-impl<'cache> EventFilter for RoomReadReceiptEventFilter<'cache> {
+impl<'cache> ReceiptScope for RoomReceiptScope<'cache> {
     fn room_id(&self) -> &RoomId {
         self.room_id
-    }
-
-    fn filter(&self, event: &TimelineEvent) -> bool {
-        // This type is built from a `RoomEventCacheState`. The room event cache
-        // contains all events, including in-thread events. We need to filter
-        // them!
-        if !self.with_threading_support {
-            return true;
-        }
-        // Edits/reactions to replies belong to their thread too. Unknown
-        // targets stay in the room; an unresolved relation is not proof
-        // of thread scope.
-        match extract_relation(event.raw()) {
-            Some((RelationType::Thread, _)) => false,
-            Some((_, target)) => !self.thread_reply_ids.contains(&target),
-            None => true,
-        }
     }
 
     fn receipt_thread_matches(&self, receipt_thread: &ReceiptThread) -> bool {
@@ -452,6 +473,45 @@ impl<'cache> EventFilter for RoomReadReceiptEventFilter<'cache> {
     }
 }
 
+#[cfg(test)]
+impl<'cache> ReceiptScope for RoomReadReceiptEventFilter<'cache> {
+    fn room_id(&self) -> &RoomId {
+        self.room_id
+    }
+
+    fn receipt_thread_matches(&self, receipt_thread: &ReceiptThread) -> bool {
+        self.scope().receipt_thread_matches(receipt_thread)
+    }
+
+    async fn stored_receipt_event_for_user(
+        &self,
+        user_id: &UserId,
+        receipt_type: ReceiptType,
+    ) -> Option<(OwnedEventId, Receipt)> {
+        self.scope().stored_receipt_event_for_user(user_id, receipt_type).await
+    }
+}
+
+#[cfg(test)]
+impl<'cache> EventFilter for RoomReadReceiptEventFilter<'cache> {
+    fn filter(&self, event: &TimelineEvent) -> bool {
+        // This type is built from a `RoomEventCacheState`. The room event cache
+        // contains all events, including in-thread events. We need to filter
+        // them!
+        if !self.with_threading_support {
+            return true;
+        }
+        // Edits/reactions to replies belong to their thread too. Unknown
+        // targets stay in the room; an unresolved relation is not proof
+        // of thread scope.
+        match extract_relation(event.raw()) {
+            Some((RelationType::Thread, _)) => false,
+            Some((_, target)) => !self.thread_reply_ids.contains(&target),
+            None => true,
+        }
+    }
+}
+
 /// Type to filter in-thread events that are candidates for read receipts.
 pub struct ThreadReadReceiptEventFilter<'cache> {
     room_id: &'cache RoomId,
@@ -474,14 +534,16 @@ impl<'cache> ThreadReadReceiptEventFilter<'cache> {
 }
 
 impl<'cache> EventFilter for ThreadReadReceiptEventFilter<'cache> {
-    fn room_id(&self) -> &RoomId {
-        self.room_id
-    }
-
     fn filter(&self, event: &TimelineEvent) -> bool {
         // The root is displayed here too, but belongs to the main timeline's
         // count.
         event.event_id() != Some(self.thread_id)
+    }
+}
+
+impl<'cache> ReceiptScope for ThreadReadReceiptEventFilter<'cache> {
+    fn room_id(&self) -> &RoomId {
+        self.room_id
     }
 
     fn receipt_thread_matches(&self, receipt_thread: &ReceiptThread) -> bool {
@@ -514,6 +576,32 @@ impl<'cache> EventFilter for ThreadReadReceiptEventFilter<'cache> {
 /// likely to be ahead in the timeline, so we look for them first).
 const ALL_RECEIPT_TYPES: [ReceiptType; 2] = [ReceiptType::ReadPrivate, ReceiptType::Read];
 
+/// Add the receipts of a new receipt event to the pending receipts list. We'll
+/// try to chase them later.
+fn stash_new_receipts<T>(
+    user_id: &UserId,
+    scope: &T,
+    pending_receipts: &mut RingBuffer<OwnedEventId>,
+    new_receipt_event: Option<&ReceiptEventContent>,
+) where
+    T: ReceiptScope,
+{
+    let Some(receipt_event) = new_receipt_event else { return };
+
+    for (event_id, receipts) in &receipt_event.0 {
+        for ty in ALL_RECEIPT_TYPES {
+            if let Some(receipts) = receipts.get(&ty)
+                && let Some(receipt) = receipts.get(user_id)
+                && scope.receipt_thread_matches(&receipt.thread)
+            {
+                // Add it to the pending receipts list.
+                trace!(%event_id, "found new receipt (added to pending)");
+                pending_receipts.push(event_id.clone());
+            }
+        }
+    }
+}
+
 /// Return a new better (i.e. more recent) receipt based on a search of the
 /// linked chunk.
 ///
@@ -536,22 +624,7 @@ fn select_best_receipt<T>(
 where
     T: EventFilter,
 {
-    // If we had a new receipt event, add the receipts it contains to the
-    // pending receipts list. We'll try to chase them later.
-    if let Some(receipt_event) = new_receipt_event {
-        for (event_id, receipts) in &receipt_event.0 {
-            for ty in ALL_RECEIPT_TYPES {
-                if let Some(receipts) = receipts.get(&ty)
-                    && let Some(receipt) = receipts.get(user_id)
-                    && event_filter.receipt_thread_matches(&receipt.thread)
-                {
-                    // Add it to the pending receipts list.
-                    trace!(%event_id, "found new receipt (added to pending)");
-                    pending_receipts.push(event_id.clone());
-                }
-            }
-        }
-    }
+    stash_new_receipts(user_id, event_filter, pending_receipts, new_receipt_event);
 
     // This loop folds two actions at once:
     //
@@ -628,16 +701,13 @@ where
 /// Doesn't return a `Result`, because this is entirely optional; if the store
 /// fails to load these receipts, the worst that can happen is incorrect unread
 /// counts until the next receipt event is received from sync.
-async fn try_find_stored_receipts<T>(
-    user_id: &UserId,
-    event_filter: &T,
-    read_receipts: &mut ReadReceipts,
-) where
-    T: EventFilter,
+async fn try_find_stored_receipts<T>(user_id: &UserId, scope: &T, read_receipts: &mut ReadReceipts)
+where
+    T: ReceiptScope,
 {
     for receipt_type in ALL_RECEIPT_TYPES {
         if let Some((event_id, _receipt)) =
-            event_filter.stored_receipt_event_for_user(user_id, receipt_type).await
+            scope.stored_receipt_event_for_user(user_id, receipt_type).await
         {
             trace!(%event_id, "Found a dormant receipt in the store");
 
@@ -753,14 +823,7 @@ where
     // even found the latest active receipt! Hand it the receipt event ids we're
     // chasing so the backfill can stop as soon as one of them is loaded.
     if let Some(back_pagination_queue) = back_pagination_queue {
-        let targets = read_receipts
-            .pending
-            .iter()
-            .cloned()
-            .chain(read_receipts.latest_active.as_ref().map(|receipt| receipt.event_id.clone()))
-            .collect::<HashSet<_>>();
-
-        paginate_for_read_receipt(back_pagination_queue, event_filter.room_id(), targets);
+        paginate_for_missing_receipt(back_pagination_queue, event_filter.room_id(), read_receipts);
     }
 
     // #2614: the previous counts include events that are no longer resident;
@@ -792,8 +855,117 @@ where
     false
 }
 
-/// Is the event worth marking a timeline as unread?
-fn marks_as_unread(event: &Raw<AnySyncTimelineEvent>, user_id: &UserId) -> bool {
+/// [`compute_unread_counts_with_carry_over`] for a room, from its
+/// [`RoomUnreadIndex`] instead of its events (Koushi #2724).
+///
+/// The result is the same. The work depends on what changed since the previous
+/// call and on the events that share a chunk with the receipt, not on the
+/// number of resident events.
+///
+/// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+#[instrument(skip_all, fields(room_id = %scope.room_id()))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn compute_room_unread_counts(
+    user_id: &UserId,
+    receipt_event: Option<&ReceiptEventContent>,
+    index: &mut RoomUnreadIndex,
+    event_store: &EventCacheStoreLockGuard,
+    scope: &RoomReceiptScope<'_>,
+    read_receipts: &mut ReadReceipts,
+    back_pagination_queue: Option<&BackPaginationQueue>,
+    carry_over: Option<&[TimelineEvent]>,
+) -> Result<bool, crate::event_cache::EventCacheError> {
+    debug!(?read_receipts, "Starting");
+
+    index.settle(event_store).await?;
+
+    if read_receipts.latest_active.is_none() {
+        try_find_stored_receipts(user_id, scope, read_receipts).await;
+    }
+
+    stash_new_receipts(user_id, scope, &mut read_receipts.pending, receipt_event);
+
+    let latest_active = read_receipts.latest_active.as_ref().map(|receipt| &*receipt.event_id);
+
+    if let Some((event_id, totals)) =
+        index.count_after_best_receipt(latest_active, &mut read_receipts.pending)
+    {
+        trace!(%event_id, "Saving a new active read receipt");
+        read_receipts.latest_active = Some(LatestReadReceipt { event_id });
+        read_receipts.reset();
+        read_receipts.add(totals);
+
+        debug!(?read_receipts, "after finding a better receipt");
+        return Ok(true);
+    }
+
+    if let Some(back_pagination_queue) = back_pagination_queue {
+        paginate_for_missing_receipt(back_pagination_queue, scope.room_id(), read_receipts);
+    }
+
+    if let Some(batch) = carry_over {
+        read_receipts.add(index.count_events(batch));
+        debug!(?read_receipts, "no resident receipt; carried partial counts over");
+    } else {
+        read_receipts.reset();
+        read_receipts.add(index.count_all());
+        debug!(?read_receipts, "no better receipt");
+    }
+
+    Ok(false)
+}
+
+/// Check the result of [`compute_room_unread_counts`] against a computation that
+/// reads all the resident events.
+///
+/// It runs at every update of the counts of a room, so that all the tests of the
+/// event cache check that the index of the room follows its events.
+#[cfg(test)]
+pub(super) async fn assert_same_as_full_computation(
+    room: &super::room::RoomEventCacheState,
+    state_store: &DynStateStore,
+    event_store: &EventCacheStoreLockGuard,
+    receipt_event: Option<&ReceiptEventContent>,
+    carry_over: Option<&[TimelineEvent]>,
+    previous: &ReadReceipts,
+    (read_receipts, receipt_resident): (&ReadReceipts, bool),
+) {
+    let events = room.room_linked_chunk();
+    let filter = RoomReadReceiptEventFilter::from_events(
+        &room.room_id,
+        room.enabled_thread_support,
+        events,
+        state_store,
+        event_store,
+    )
+    .await
+    .expect("the relation targets can be read");
+
+    let mut expected = previous.clone();
+    let expected_receipt_resident = compute_unread_counts_with_carry_over(
+        &room.own_user_id,
+        receipt_event,
+        events,
+        &filter,
+        &mut expected,
+        None,
+        carry_over,
+    )
+    .await;
+
+    assert_eq!(
+        (read_receipts, receipt_resident),
+        (&expected, expected_receipt_resident),
+        "the unread index doesn't match the full computation"
+    );
+}
+
+/// Is the event, given its relation, worth marking a timeline as unread?
+fn marks_as_unread(
+    event: &Raw<AnySyncTimelineEvent>,
+    user_id: &UserId,
+    relation: Option<&RelationType>,
+) -> bool {
     // Parse the sender from the raw event.
     if event.get_field::<OwnedUserId>("sender").ok().flatten().as_deref() == Some(user_id) {
         tracing::trace!("not interesting because sent by the current user");
@@ -825,7 +997,7 @@ fn marks_as_unread(event: &Raw<AnySyncTimelineEvent>, user_id: &UserId) -> bool 
     }
 
     // Filter out edits.
-    if let Some((RelationType::Replacement, _)) = extract_relation(event) {
+    if relation == Some(&RelationType::Replacement) {
         tracing::trace!("not interesting because edited");
         return false;
     }
@@ -931,27 +1103,37 @@ mod redaction_notification_tests;
 mod tests {
     use std::{num::NonZeroUsize, ops::Not as _};
 
-    use matrix_sdk_base::{read_receipts::ReadReceipts, store::MemoryStore};
+    use matrix_sdk_base::{
+        read_receipts::ReadReceipts, serde_helpers::extract_relation, store::MemoryStore,
+    };
     use matrix_sdk_common::{deserialized_responses::TimelineEvent, ring_buffer::RingBuffer};
     use matrix_sdk_test::{User, event_factory::EventFactory};
     use ruma::{
         EventId, MilliSecondsSinceUnixEpoch, RoomId, UserId, event_id,
         events::{
+            AnySyncTimelineEvent,
             receipt::{Receipt, ReceiptThread, ReceiptType},
             room::{member::MembershipState, message::MessageType},
         },
         owned_event_id,
         push::{Action, HighlightTweakValue, Tweak},
-        room_id, user_id,
+        room_id,
+        serde::Raw,
+        user_id,
     };
 
     use super::{
         EventFilter, MaybeReceiptEventContent, ReadReceiptsExt as _, RoomReadReceiptEventFilter,
-        marks_as_unread, select_best_receipt, stop_on_event_ids,
+        select_best_receipt, stop_on_event_ids,
     };
     use crate::event_cache::caches::{
         event_linked_chunk::EventLinkedChunk, pagination::BackPaginationOutcome,
     };
+
+    fn marks_as_unread(event: &Raw<AnySyncTimelineEvent>, user_id: &UserId) -> bool {
+        let relation = extract_relation(event);
+        super::marks_as_unread(event, user_id, relation.as_ref().map(|(relation, _)| relation))
+    }
 
     /// `stop_on_event_ids` breaks as soon as one of its target ids is loaded;
     /// with no targets it never breaks (falls back to the batch cap).

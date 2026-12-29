@@ -66,10 +66,7 @@ use super::{
         EventLocation, TimelineVectorDiffs,
         event_linked_chunk::EventLinkedChunk,
         pagination::SharedPaginationStatus,
-        read_receipts::{
-            MaybeReceiptEventContent, RoomReadReceiptEventFilter,
-            compute_unread_counts_with_carry_over,
-        },
+        read_receipts::{MaybeReceiptEventContent, RoomReceiptScope, compute_room_unread_counts},
         subscriber::SubscribersHandle,
     },
     RFindMapOutcome, RoomEventCacheUpdate, RoomEventCacheUpdateSender,
@@ -88,6 +85,7 @@ static NEXT_GAP_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct RoomEventCacheState {
     /// Whether thread support has been enabled for the event cache.
+    #[cfg(test)]
     pub enabled_thread_support: bool,
 
     /// The room this state relates to.
@@ -243,6 +241,7 @@ impl RoomEventCacheState {
 
         let mut state = RoomEventCacheState {
             own_user_id,
+            #[cfg(test)]
             enabled_thread_support,
             room_id,
             weak_room,
@@ -269,6 +268,12 @@ impl RoomEventCacheState {
         };
 
         state.rebuild_pending_redactions_with_store(&store_guard).await?;
+        state.room_linked_chunk.index_unread_events(
+            &state.room_id,
+            &state.own_user_id,
+            enabled_thread_support,
+            &store_guard,
+        );
 
         Ok(state)
     }
@@ -296,6 +301,7 @@ impl RoomEventCacheState {
             history_unloaded: self.history_unloaded,
             history_retained: self.history_retained,
             history_pinned: self.history_pins > 0,
+            unread_work: self.room_linked_chunk.unread_work(),
         }
     }
 
@@ -1488,25 +1494,38 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         let mut read_receipts = prev_read_receipts.clone();
 
         let client = room.client();
-        let event_filter =
-            RoomReadReceiptEventFilter::new(&self.state, client.state_store(), &self.store).await?;
+
+        let state = &mut *self.state;
 
         // #2614: once unloaded, the counts may cover events that are not
         // resident; a recount without a resident receipt must not drop them.
-        let carry_over = self
-            .state
+        let carry_over = state
             .unread_counts_partial
-            .then(|| if self.state.post_processing_live_sync_batch { batch } else { &[][..] });
-        let receipt_resident = compute_unread_counts_with_carry_over(
-            &self.state.own_user_id,
+            .then(|| if state.post_processing_live_sync_batch { batch } else { &[][..] });
+        let receipt_resident = compute_room_unread_counts(
+            &state.own_user_id,
             receipt_event,
-            &self.state.room_linked_chunk,
-            &event_filter,
+            state.room_linked_chunk.unread_index().expect("the room has an unread index"),
+            &self.store,
+            &RoomReceiptScope { room_id: &state.room_id, state_store: client.state_store() },
             &mut read_receipts,
-            self.state.back_pagination_queue.as_ref(),
+            state.back_pagination_queue.as_ref(),
             carry_over,
         )
+        .await?;
+
+        #[cfg(test)]
+        super::super::read_receipts::assert_same_as_full_computation(
+            state,
+            client.state_store(),
+            &self.store,
+            receipt_event,
+            carry_over,
+            &prev_read_receipts,
+            (&read_receipts, receipt_resident),
+        )
         .await;
+
         if receipt_resident {
             self.state.unread_counts_partial = false;
         }
