@@ -266,6 +266,19 @@ impl SqliteCryptoStore {
 
 const DATABASE_VERSION: u8 = 19;
 
+/// The indexes of the pending work queues, see [`create_pending_work_indexes`].
+const PENDING_WORK_INDEXES: &str =
+    include_str!("../migrations/crypto_store/pending_work_indexes.sql");
+
+/// The next batch of sessions to back up. The predicate must stay the one of
+/// the partial index in [`PENDING_WORK_INDEXES`], or SQLite scans the table.
+const INBOUND_GROUP_SESSIONS_FOR_BACKUP_QUERY: &str =
+    "SELECT data FROM inbound_group_session WHERE backed_up = FALSE LIMIT ?";
+
+/// The secret requests to send. The predicate must stay the one of the partial
+/// index in [`PENDING_WORK_INDEXES`], or SQLite scans the table.
+const UNSENT_SECRET_REQUESTS_QUERY: &str = "SELECT data FROM key_requests WHERE sent_out = FALSE";
+
 /// key for the dehydrated device pickle key in the key/value table.
 const DEHYDRATED_DEVICE_PICKLE_KEY: &str = "dehydrated_device_pickle_key";
 
@@ -557,7 +570,22 @@ pub(crate) async fn run_migrations(
         .await?;
     }
 
-    Ok(())
+    create_pending_work_indexes(&conn).await
+}
+
+/// Create the indexes of the pending work queues if they are missing.
+///
+/// They only make queries faster and any version of the SDK can use a store
+/// with or without them, so they don't get a version of the database: this runs
+/// whenever a store is opened. A migration that rebuilds one of the tables
+/// doesn't need to care about them.
+///
+/// There is no transaction around the statements on purpose. Each of them is
+/// atomic, and if one fails the next open creates what is missing. An index
+/// that exists needs no write lock, so that opening an up-to-date store never
+/// waits for another writer here.
+async fn create_pending_work_indexes(conn: &SqliteAsyncConn) -> Result<()> {
+    Ok(conn.execute_batch(PENDING_WORK_INDEXES).await?)
 }
 
 trait SqliteConnectionExt {
@@ -910,10 +938,9 @@ trait SqliteObjectCryptoStoreExt: SqliteAsyncConnExt {
 
     async fn get_inbound_group_sessions_for_backup(&self, limit: usize) -> Result<Vec<Vec<u8>>> {
         Ok(self
-            .prepare(
-                "SELECT data FROM inbound_group_session WHERE backed_up = FALSE LIMIT ?",
-                move |mut stmt| stmt.query((limit,))?.mapped(|row| row.get(0)).collect(),
-            )
+            .prepare(INBOUND_GROUP_SESSIONS_FOR_BACKUP_QUERY, move |mut stmt| {
+                stmt.query((limit,))?.mapped(|row| row.get(0)).collect()
+            })
             .await?)
     }
 
@@ -1040,7 +1067,7 @@ trait SqliteObjectCryptoStoreExt: SqliteAsyncConnExt {
 
     async fn get_unsent_secret_requests(&self) -> Result<Vec<Vec<u8>>> {
         Ok(self
-            .prepare("SELECT data FROM key_requests WHERE sent_out = FALSE", |mut stmt| {
+            .prepare(UNSENT_SECRET_REQUESTS_QUERY, |mut stmt| {
                 stmt.query(())?.mapped(|row| row.get(0)).collect()
             })
             .await?)
@@ -1967,6 +1994,9 @@ impl CryptoStore for SqliteCryptoStore {
 #[cfg(test)]
 #[path = "crypto_store_history_recovery_tests.rs"]
 mod history_recovery_tests;
+
+#[cfg(test)]
+mod pending_work_index_tests;
 
 #[cfg(test)]
 mod tests {
