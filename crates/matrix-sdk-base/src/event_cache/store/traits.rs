@@ -241,6 +241,18 @@ pub trait EventCacheStore: AsyncTraitDeps {
         after_position: u64,
     ) -> Result<bool, Self::Error>;
 
+    /// Prove that a previously resolved event position is the tail of a
+    /// gap-free linked chunk. False means the caller must validate normally.
+    #[doc(hidden)]
+    async fn proves_gap_free_tail(
+        &self,
+        _linked_chunk_id: LinkedChunkId<'_>,
+        _chunk_id: ChunkIdentifier,
+        _position: u64,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
     /// Content-free aggregate counters for persisted event-body reads.
     #[doc(hidden)]
     fn persisted_event_read_diagnostics(&self) -> PersistedEventReadDiagnostics {
@@ -519,6 +531,15 @@ impl<T: EventCacheStore> EventCacheStore for EraseEventCacheStoreError<T> {
             .chunk_has_events_after_position(linked_chunk_id, chunk_id, after_position)
             .await
             .map_err(Into::into)
+    }
+
+    async fn proves_gap_free_tail(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_id: ChunkIdentifier,
+        position: u64,
+    ) -> Result<bool, Self::Error> {
+        self.0.proves_gap_free_tail(linked_chunk_id, chunk_id, position).await.map_err(Into::into)
     }
 
     fn persisted_event_read_diagnostics(&self) -> PersistedEventReadDiagnostics {

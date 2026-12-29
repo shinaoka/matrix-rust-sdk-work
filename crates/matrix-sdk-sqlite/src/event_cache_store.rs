@@ -2057,6 +2057,30 @@ impl EventCacheStore for SqliteEventCacheStore {
             .await
     }
 
+    async fn proves_gap_free_tail(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_id: ChunkIdentifier,
+        position: u64,
+    ) -> Result<bool, Self::Error> {
+        let linked_chunk_id =
+            self.encryption.encode_linked_chunk(keys::LINKED_CHUNKS, &linked_chunk_id);
+        self.read()
+            .await?
+            .with_transaction(move |txn| -> Result<_> {
+                Ok(txn.query_row(
+                    "SELECT COALESCE((SELECT id FROM linked_chunks INDEXED BY linked_chunks_tail_idx
+                         WHERE linked_chunk_id = ?1 AND next IS NULL) = ?2, 0)
+                     AND NOT EXISTS (SELECT 1 FROM gap_chunks WHERE linked_chunk_id = ?1)
+                     AND NOT EXISTS (SELECT 1 FROM event_chunks
+                         WHERE linked_chunk_id = ?1 AND chunk_id = ?2 AND position > ?3)",
+                    (&linked_chunk_id, chunk_id.index(), position),
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+    }
+
     fn persisted_event_read_diagnostics(&self) -> PersistedEventReadDiagnostics {
         self.read_counters.snapshot()
     }
