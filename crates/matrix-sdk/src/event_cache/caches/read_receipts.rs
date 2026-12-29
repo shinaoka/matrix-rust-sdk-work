@@ -400,6 +400,10 @@ impl<'cache> RoomReadReceiptEventFilter<'cache> {
             let mut loaded_ids = HashSet::new();
             let mut related_ids = HashSet::new();
             for (_, event) in events.events() {
+                full_work::update(|work| {
+                    work.events_visited += 1;
+                    work.events_parsed += 1;
+                });
                 let id = event.event_id();
                 if let Some(id) = id {
                     loaded_ids.insert(id.to_owned());
@@ -420,6 +424,7 @@ impl<'cache> RoomReadReceiptEventFilter<'cache> {
             // remains. Resolve each missing target once, without
             // loading network history.
             for target in related_ids.difference(&loaded_ids) {
+                full_work::update(|work| work.target_lookups += 1);
                 if let Some(event) = event_store.find_event(room_id, target).await?
                     && extract_thread_root(event.raw()).is_some()
                 {
@@ -501,6 +506,10 @@ impl<'cache> EventFilter for RoomReadReceiptEventFilter<'cache> {
         if !self.with_threading_support {
             return true;
         }
+        full_work::update(|work| {
+            work.events_visited += 1;
+            work.events_parsed += 1;
+        });
         // Edits/reactions to replies belong to their thread too. Unknown
         // targets stay in the room; an unresolved relation is not proof
         // of thread scope.
@@ -915,11 +924,37 @@ pub(crate) async fn compute_room_unread_counts(
     Ok(false)
 }
 
-/// Check the result of [`compute_room_unread_counts`] against a computation that
-/// reads all the resident events.
+/// The work of the full computation, to compare it to the one of
+/// [`RoomUnreadIndex`]. It leaves out the content parsed again by
+/// [`EventCounts`].
+#[cfg(test)]
+pub(super) mod full_work {
+    use std::cell::Cell;
+
+    use crate::event_cache::EventCacheUnreadWork;
+
+    thread_local! {
+        static WORK: Cell<EventCacheUnreadWork> = Cell::default();
+    }
+
+    pub(super) fn update(update: impl FnOnce(&mut EventCacheUnreadWork)) {
+        let mut work = WORK.get();
+        update(&mut work);
+        WORK.set(work);
+    }
+
+    /// The work done in this thread, that is by the current test.
+    #[cfg(feature = "sqlite")]
+    pub fn get() -> EventCacheUnreadWork {
+        WORK.get()
+    }
+}
+
+/// Check the result of [`compute_room_unread_counts`] against a computation
+/// that reads all the resident events.
 ///
-/// It runs at every update of the counts of a room, so that all the tests of the
-/// event cache check that the index of the room follows its events.
+/// It runs at every update of the counts of a room, so that all the tests of
+/// the event cache check that the index of the room follows its events.
 #[cfg(test)]
 pub(super) async fn assert_same_as_full_computation(
     room: &super::room::RoomEventCacheState,

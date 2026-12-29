@@ -88,10 +88,13 @@ impl StoredEventWatch {
     }
 }
 
+/// The watches of each room, dropped by their owners.
+type WatchesByRoom = HashMap<OwnedRoomId, Vec<Weak<Mutex<WatchState>>>>;
+
 /// All the live [`StoredEventWatch`]es of a store.
 #[derive(Clone, Default)]
 pub(super) struct StoredEventWatches {
-    by_room: Arc<Mutex<HashMap<OwnedRoomId, Vec<Weak<Mutex<WatchState>>>>>>,
+    by_room: Arc<Mutex<WatchesByRoom>>,
 }
 
 impl StoredEventWatches {

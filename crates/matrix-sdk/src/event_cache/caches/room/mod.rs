@@ -1179,6 +1179,9 @@ mod tests {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod history_residency_tests;
 
+#[cfg(all(test, feature = "sqlite", not(target_family = "wasm")))]
+mod unread_index_tests;
+
 #[cfg(all(test, not(target_family = "wasm")))]
 // This uses the cross-process lock, so needs time support.
 mod history_trim_tests;

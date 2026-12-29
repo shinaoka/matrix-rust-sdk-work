@@ -520,7 +520,13 @@ impl Facts {
         if let Relation::Other(target_id) = &facts.relation {
             let target = self.targets.entry(target_id.clone()).or_insert_with(|| {
                 self.unsettled.push(target_id.clone());
-                Target::default()
+                // An event is normally pushed after the one it relates to:
+                // classify it now instead of visiting the chunk again.
+                let in_thread = self
+                    .residents
+                    .get(target_id)
+                    .is_some_and(|resident| resident.thread_replies > 0);
+                Target { in_thread, ..Default::default() }
             });
             *target.dependents.entry(identifier).or_default() += 1;
             facts.in_thread = target.in_thread;
