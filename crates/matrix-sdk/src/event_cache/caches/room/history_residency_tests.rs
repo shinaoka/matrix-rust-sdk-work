@@ -29,7 +29,13 @@ use matrix_sdk_base::{
 };
 use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
 use matrix_sdk_test::{async_test, event_factory::EventFactory};
-use ruma::{OwnedEventId, OwnedRoomId, user_id};
+use ruma::{
+    OwnedEventId, OwnedRoomId,
+    events::{AnyRoomAccountDataEvent, AnySyncEphemeralRoomEvent},
+    serde::Raw,
+    user_id,
+};
+use serde_json::json;
 
 use crate::{
     Client,
@@ -274,6 +280,99 @@ async fn test_a_pinned_room_survives_sync_updates_and_the_last_unpin_unloads() {
     let diagnostics = event_cache.memory_diagnostics().await;
     assert_eq!(diagnostics.events, 0, "{diagnostics:?}");
     assert_eq!(diagnostics.pinned_rooms, 0);
+}
+
+#[async_test]
+async fn test_ignored_updates_do_not_rehydrate_an_unloaded_room() {
+    let client = client_with_store().await;
+    let event_cache = client.event_cache().unwrap();
+    event_cache.set_unload_unretained_room_history(true).await.unwrap();
+    join(&client, &[0]);
+    sync_rooms(&client, &[0], 0, 3, true).await;
+    let setup = event_cache.memory_diagnostics().await;
+    assert_eq!(setup.events, 0, "{setup:?}");
+    assert_eq!(setup.unloaded_rooms, 1, "{setup:?}");
+    assert_eq!(setup.history_rehydrations, 0, "{setup:?}");
+
+    let room_id = room(0);
+    let peer = user_id!("@peer:example.invalid");
+
+    // Typing alone is delivered as a joined update with no own receipt.
+    let typing: Raw<AnySyncEphemeralRoomEvent> =
+        Raw::new(&json!({"type": "m.typing", "content": {"user_ids": [peer]}}))
+            .unwrap()
+            .cast_unchecked();
+    let mut updates = RoomUpdates::default();
+    updates.joined.insert(
+        room_id.clone(),
+        JoinedRoomUpdate { ephemeral: vec![typing], ..Default::default() },
+    );
+    event_cache.handle_room_updates(updates).await.unwrap();
+    let after_typing = event_cache.memory_diagnostics().await;
+    assert_eq!(after_typing.history_rehydrations, 0, "{after_typing:?}");
+    assert_eq!(after_typing.events, 0, "{after_typing:?}");
+
+    // Account data alone does not need writable history.
+    let account_data: Raw<AnyRoomAccountDataEvent> =
+        Raw::new(&json!({"type": "m.fully_read", "content": {"event_id": event_id(0, 1)}}))
+            .unwrap()
+            .cast_unchecked();
+    let mut updates = RoomUpdates::default();
+    updates.joined.insert(
+        room_id.clone(),
+        JoinedRoomUpdate { account_data: vec![account_data], ..Default::default() },
+    );
+    event_cache.handle_room_updates(updates).await.unwrap();
+    assert_eq!(event_cache.memory_diagnostics().await.history_rehydrations, 0);
+
+    // Another user's receipt is broadcast, not applied to the unread counts.
+    let receipt: Raw<AnySyncEphemeralRoomEvent> = Raw::new(&json!({
+        "type": "m.receipt",
+        "content": { event_id(0, 1).to_string(): {"m.read": {peer: {"ts": 1}}} },
+    }))
+    .unwrap()
+    .cast_unchecked();
+    let mut updates = RoomUpdates::default();
+    updates.joined.insert(
+        room_id.clone(),
+        JoinedRoomUpdate { ephemeral: vec![receipt], ..Default::default() },
+    );
+    event_cache.handle_room_updates(updates).await.unwrap();
+    assert_eq!(event_cache.memory_diagnostics().await.history_rehydrations, 0);
+
+    // An own receipt still reloads the tail to recompute the unread counts.
+    let own = client.user_id().unwrap().to_owned();
+    let own_receipt: Raw<AnySyncEphemeralRoomEvent> = Raw::new(&json!({
+        "type": "m.receipt",
+        "content": { event_id(0, 1).to_string(): {"m.read": {own: {"ts": 2}}} },
+    }))
+    .unwrap()
+    .cast_unchecked();
+    let mut updates = RoomUpdates::default();
+    updates.joined.insert(
+        room_id.clone(),
+        JoinedRoomUpdate { ephemeral: vec![own_receipt], ..Default::default() },
+    );
+    event_cache.handle_room_updates(updates).await.unwrap();
+    let after_own_receipt = event_cache.memory_diagnostics().await;
+    assert_eq!(after_own_receipt.history_rehydrations, 1, "{after_own_receipt:?}");
+    assert_eq!(after_own_receipt.events, 0, "{after_own_receipt:?}");
+
+    // A real timeline append reloads the tail again.
+    let f = EventFactory::new().room(&room_id).sender(peer);
+    let append = f.text_msg("real append").event_id(event_id(0, 3)).into_event();
+    let mut updates = RoomUpdates::default();
+    updates.joined.insert(
+        room_id,
+        JoinedRoomUpdate {
+            timeline: Timeline { limited: false, prev_batch: None, events: vec![append] },
+            ..Default::default()
+        },
+    );
+    event_cache.handle_room_updates(updates).await.unwrap();
+    let after_append = event_cache.memory_diagnostics().await;
+    assert_eq!(after_append.history_rehydrations, 2, "{after_append:?}");
+    assert_eq!(after_append.events, 0, "{after_append:?}");
 }
 
 async fn wait_for_events(client: &Client, expected: u64) {
