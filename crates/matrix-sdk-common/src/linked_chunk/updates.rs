@@ -343,6 +343,12 @@ impl<Item, Gap> UpdatesInner<Item, Gap> {
         *self.last_index_per_reader.get(&token).expect("unknown reader token") == self.updates.len()
     }
 
+    /// Remove a reader token, so that the garbage collector can release
+    /// updates that this reader will never read.
+    pub(super) fn remove_reader_token(&mut self, token: ReaderToken) {
+        let _ = self.last_index_per_reader.remove(&token);
+    }
+
     /// Return the number of updates in the buffer.
     #[cfg(test)]
     fn len(&self) -> usize {
@@ -408,7 +414,7 @@ impl<Item, Gap> Drop for UpdateReader<Item, Gap> {
     fn drop(&mut self) {
         // Otherwise the updates would wait for this reader forever.
         if let Ok(mut updates) = self.updates.write() {
-            updates.last_index_per_reader.remove(&self.token);
+            updates.remove_reader_token(self.token);
         }
     }
 }
@@ -473,10 +479,7 @@ impl<Item, Gap> Drop for UpdatesSubscriber<Item, Gap> {
         if let Some(updates) = self.updates.upgrade() {
             let mut updates = updates.write().unwrap();
 
-            // Remove the reader token from `UpdatesInner`. It's safe to ignore
-            // the result of `remove` here: `None` means the token was already
-            // removed (note: it should be unreachable).
-            let _ = updates.last_index_per_reader.remove(&self.token);
+            updates.remove_reader_token(self.token);
         }
     }
 }
@@ -998,6 +1001,51 @@ mod tests {
         // When dropping the `LinkedChunk`, it closes the stream.
         drop(linked_chunk);
         assert_matches!(updates_subscriber1.as_mut().poll_next(&mut context1), Poll::Ready(None));
+    }
+
+    #[test]
+    fn test_dropped_order_tracker_does_not_retain_updates() {
+        use super::Update::*;
+
+        let mut linked_chunk = LinkedChunk::<10, char, ()>::new_with_update_history();
+
+        // Create the first chunk and consume its update, so the next push emits
+        // a single `PushItems` update.
+        let _ = linked_chunk.first_chunk();
+        let _ = linked_chunk.updates().unwrap().take();
+
+        let tracker = linked_chunk.order_tracker(None).unwrap();
+        let tracker_token = linked_chunk.updates().unwrap().inner.read().unwrap().last_token;
+
+        linked_chunk.push_items_back(['a']);
+
+        // The main reader consumes the update, but the order tracker has not.
+        assert_eq!(
+            linked_chunk.updates().unwrap().take(),
+            &[PushItems { at: Position(ChunkIdentifier(0), 0), items: vec!['a'] }],
+        );
+
+        {
+            let updates = linked_chunk.updates().unwrap();
+            let inner = updates.inner.read().unwrap();
+
+            assert_eq!(inner.len(), 1);
+            assert_eq!(inner.last_index_per_reader.get(&tracker_token), Some(&0));
+        }
+
+        // Dropping the order tracker removes its reader token, so the next
+        // garbage collection releases the update it was retaining.
+        drop(tracker);
+
+        assert!(linked_chunk.updates().unwrap().take().is_empty());
+
+        {
+            let updates = linked_chunk.updates().unwrap();
+            let inner = updates.inner.read().unwrap();
+
+            assert_eq!(inner.len(), 0);
+            assert_eq!(inner.last_index_per_reader.get(&tracker_token), None);
+        }
     }
 
     #[test]
