@@ -264,7 +264,7 @@ where
                     let existing = self
                         .items_chunks
                         .iter_mut()
-                        .find(|item| item.position == at)
+                        .find(|row| row.linked_chunk_id == linked_chunk_id && row.position == at)
                         .expect("trying to replace at an unknown position");
                     assert!(
                         matches!(existing.item, Either::Item(..)),
@@ -927,7 +927,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use assert_matches::assert_matches;
-    use ruma::room_id;
+    use ruma::{event_id, room_id};
 
     use super::{super::lazy_loader::from_all_chunks, ChunkIdentifier as CId, *};
 
@@ -1651,6 +1651,57 @@ mod tests {
                 },
             ],
         );
+    }
+
+    #[test]
+    fn test_replace_item_only_in_the_requested_linked_chunk() {
+        let room_id = room_id!("!r0:matrix.org");
+        let room_chunk_id = OwnedLinkedChunkId::Room(room_id.to_owned());
+        let thread_chunk_id =
+            OwnedLinkedChunkId::Thread(room_id.to_owned(), event_id!("$thread").to_owned());
+
+        let mut relational_linked_chunk = RelationalLinkedChunk::<_, char, ()>::new();
+
+        // Push the thread first, so that its rows precede the room's rows in
+        // `items_chunks` for the same positions.
+        relational_linked_chunk
+            .apply_updates(
+                thread_chunk_id.as_ref(),
+                vec![
+                    Update::NewItemsChunk { previous: None, new: CId::new(0), next: None },
+                    Update::PushItems {
+                        at: Position::new(CId::new(0), 0),
+                        items: vec!['x', 'y', 'z'],
+                    },
+                ],
+            )
+            .unwrap();
+
+        relational_linked_chunk
+            .apply_updates(
+                room_chunk_id.as_ref(),
+                vec![
+                    Update::NewItemsChunk { previous: None, new: CId::new(0), next: None },
+                    Update::PushItems {
+                        at: Position::new(CId::new(0), 0),
+                        items: vec!['a', 'b', 'c'],
+                    },
+                    Update::ReplaceItem { at: Position::new(CId::new(0), 1), item: 'B' },
+                ],
+            )
+            .unwrap();
+
+        let item_at = |linked_chunk_id: &OwnedLinkedChunkId, position: Position| {
+            &relational_linked_chunk
+                .items_chunks
+                .iter()
+                .find(|row| row.linked_chunk_id == *linked_chunk_id && row.position == position)
+                .unwrap()
+                .item
+        };
+
+        assert_eq!(item_at(&room_chunk_id, Position::new(CId::new(0), 1)), &Either::Item('B'));
+        assert_eq!(item_at(&thread_chunk_id, Position::new(CId::new(0), 1)), &Either::Item('y'));
     }
 
     #[test]
