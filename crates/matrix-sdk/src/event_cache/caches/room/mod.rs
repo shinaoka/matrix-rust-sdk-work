@@ -666,6 +666,24 @@ impl RoomEventCacheInner {
         }
     }
 
+    /// Whether this update has any part that needs writable room history.
+    ///
+    /// Account data and ephemeral events other than the own user's receipts
+    /// are delivered without touching the linked chunk, so they must not
+    /// acquire a rehydrating write guard (#2724).
+    fn needs_writable_history(
+        timeline: &Timeline,
+        read_receipts: &MaybeReceiptEventContent,
+        ambiguity_changes: &BTreeMap<OwnedEventId, AmbiguityChange>,
+        avatar_changes: Option<&BTreeMap<OwnedUserId, Option<OwnedMxcUri>>>,
+    ) -> bool {
+        !timeline.events.is_empty()
+            || timeline.prev_batch.is_some()
+            || read_receipts.is_some()
+            || !ambiguity_changes.is_empty()
+            || avatar_changes.is_some_and(|avatars| !avatars.is_empty())
+    }
+
     /// Handle a [`Timeline`], i.e. new events received by a sync for this room.
     async fn handle_timeline(
         &self,
@@ -674,6 +692,15 @@ impl RoomEventCacheInner {
         ambiguity_changes: BTreeMap<OwnedEventId, AmbiguityChange>,
         avatar_changes: Option<BTreeMap<OwnedUserId, Option<OwnedMxcUri>>>,
     ) -> Result<()> {
+        if !Self::needs_writable_history(
+            &timeline,
+            &read_receipts,
+            &ambiguity_changes,
+            avatar_changes.as_ref(),
+        ) {
+            return Ok(());
+        }
+
         self.handle_timeline_inner(
             self.state.write().await?,
             timeline,
@@ -717,15 +744,6 @@ impl RoomEventCacheInner {
         ambiguity_changes: BTreeMap<OwnedEventId, AmbiguityChange>,
         avatar_changes: Option<BTreeMap<OwnedUserId, Option<OwnedMxcUri>>>,
     ) -> Result<()> {
-        if timeline.events.is_empty()
-            && timeline.prev_batch.is_none()
-            && read_receipts.is_none()
-            && ambiguity_changes.is_empty()
-            && avatar_changes.as_ref().is_none_or(|avatars| avatars.is_empty())
-        {
-            return Ok(());
-        }
-
         trace!("adding new events");
 
         let (stored_prev_batch_token, timeline_event_diffs, mut sync_observation) =
