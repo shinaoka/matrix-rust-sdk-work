@@ -324,6 +324,10 @@ impl EncryptionSyncService {
         Ok(())
     }
 
+    pub(crate) fn position_advances(&self) -> u64 {
+        self.sliding_sync.position_advances()
+    }
+
     pub(crate) async fn expire_sync_session(&self) {
         self.sliding_sync.expire_session().await;
     }

@@ -28,7 +28,7 @@ use std::{
     future::Future,
     sync::{
         Arc, RwLock as StdRwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -108,6 +108,9 @@ pub(super) struct SlidingSyncInner {
     /// `position` being updated, before sending a new request.
     position: Arc<AsyncMutex<SlidingSyncPositionMarkers>>,
 
+    /// How often a handled response moved `position` to a different `pos`.
+    position_advances: AtomicU64,
+
     /// The lists of this Sliding Sync instance.
     lists: AsyncRwLock<BTreeMap<String, SlidingSyncList>>,
 
@@ -131,6 +134,16 @@ pub(super) struct SlidingSyncInner {
 impl SlidingSync {
     pub(super) fn new(inner: SlidingSyncInner) -> Self {
         Self { inner: Arc::new(inner) }
+    }
+
+    /// How often a handled response moved this instance to a different `pos`.
+    ///
+    /// A response that repeats the current `pos` is handled but not counted, so
+    /// this tells real progress from a server that keeps answering without any.
+    /// The positions themselves are not exposed.
+    #[doc(hidden)]
+    pub fn position_advances(&self) -> u64 {
+        self.inner.position_advances.load(Ordering::SeqCst)
     }
 
     async fn cache_to_storage(&self, position: &SlidingSyncPositionMarkers) -> Result<()> {
@@ -480,6 +493,10 @@ impl SlidingSync {
         //
         // Save the new position markers.
         debug!(previous_pos = position.pos, new_pos = pos, "Updating `pos`");
+
+        if position.pos != pos {
+            self.inner.position_advances.fetch_add(1, Ordering::SeqCst);
+        }
 
         position.pos = pos;
 
@@ -2095,6 +2112,31 @@ mod tests {
         // A single iteration: the second upload must not wait for the next one.
         sliding_sync.sync_once().await?;
         server.verify().await;
+
+        Ok(())
+    }
+
+    #[async_test]
+    async fn test_position_advances_ignores_a_repeated_pos() -> Result<()> {
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+        let sliding_sync = client.sliding_sync("advances")?.build().await?;
+        let sync = sliding_sync.sync();
+        let mut sync = pin!(sync);
+        assert_eq!(sliding_sync.position_advances(), 0);
+
+        for (pos, advances) in [("0", 1), ("0", 1), ("1", 2), ("1", 2)] {
+            let _mock_guard = Mock::given(SlidingSyncMatcher)
+                .respond_with(move |request: &Request| {
+                    let request: serde_json::Value = request.body_json().unwrap();
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({ "txn_id": request["txn_id"], "pos": pos }))
+                })
+                .mount_as_scoped(&server)
+                .await;
+            assert_matches!(sync.next().await, Some(Ok(_)));
+            assert_eq!(sliding_sync.position_advances(), advances, "after pos {pos}");
+        }
 
         Ok(())
     }

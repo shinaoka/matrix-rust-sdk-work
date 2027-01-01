@@ -1,7 +1,10 @@
 use std::{
     collections::BTreeMap,
     fmt::Debug,
-    sync::{Arc, RwLock as StdRwLock, atomic::AtomicBool},
+    sync::{
+        Arc, RwLock as StdRwLock,
+        atomic::{AtomicBool, AtomicU64},
+    },
     time::Duration,
 };
 
@@ -324,6 +327,7 @@ impl SlidingSyncBuilder {
             lists,
 
             position: Arc::new(AsyncMutex::new(SlidingSyncPositionMarkers { pos })),
+            position_advances: AtomicU64::new(0),
 
             room_subscriptions: StdRwLock::new(room_subscriptions),
             restored_room_subscriptions: AtomicBool::new(restored_room_subscriptions),
