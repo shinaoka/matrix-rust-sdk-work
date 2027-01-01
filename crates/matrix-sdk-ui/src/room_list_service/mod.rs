@@ -593,6 +593,10 @@ impl RoomListService {
         self.sliding_sync.stop_sync().map_err(Error::SlidingSync)
     }
 
+    pub(crate) fn position_advances(&self) -> u64 {
+        self.sliding_sync.position_advances()
+    }
+
     /// Force the sliding sync session to expire.
     ///
     /// This is used by [`SyncService`](crate::sync_service::SyncService).
