@@ -19,7 +19,10 @@ use std::collections::{HashMap, HashSet};
 
 use matrix_sdk_base::{
     deserialized_responses::{TimelineEventKind, UnsignedEventLocation},
-    event_cache::{Event, Gap, store::EventCacheStoreLockGuard},
+    event_cache::{
+        Event, Gap,
+        store::{EventCacheStoreError, EventCacheStoreLockGuard},
+    },
     executor::spawn,
     linked_chunk::{
         ChunkContent, ChunkIdentifier, ChunkIdentifierGenerator, ChunkMetadata, LinkedChunkId,
@@ -410,6 +413,20 @@ fn strip_relations_if_present<T>(event: &mut Raw<T>) {
         None
     };
     let _ = closure();
+}
+
+/// Whether `err` is a stored event row that cannot be decoded, as opposed to a
+/// database failure. Callers that only look up a redaction target can keep the
+/// redaction pending and let sync continue on such a row.
+pub(super) fn is_undecodable_event_error(err: &EventCacheError) -> bool {
+    matches!(
+        err,
+        EventCacheError::Storage(
+            EventCacheStoreError::Encryption(_)
+                | EventCacheStoreError::Serialization(_)
+                | EventCacheStoreError::InvalidData { .. }
+        )
+    )
 }
 
 /// Find a single event, first in-memory, then in-store.

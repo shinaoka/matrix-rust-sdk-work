@@ -765,11 +765,14 @@ impl CryptoStore for MemoryStore {
     ) -> Result<Option<GossipRequest>> {
         let key_info_string = encode_key_info(key_info);
 
-        Ok(self
-            .key_requests_by_info
-            .read()
+        // Take the locks in the same order as `save_changes`, otherwise the two can
+        // deadlock.
+        let outgoing_key_requests = self.outgoing_key_requests.read();
+        let key_requests_by_info = self.key_requests_by_info.read();
+
+        Ok(key_requests_by_info
             .get(&key_info_string)
-            .and_then(|i| self.outgoing_key_requests.read().get(i).cloned()))
+            .and_then(|i| outgoing_key_requests.get(i).cloned()))
     }
 
     async fn get_unsent_secret_requests(&self) -> Result<Vec<GossipRequest>> {
@@ -915,6 +918,80 @@ mod tests {
         let loaded_session = &sessions[0];
 
         assert_eq!(&session, loaded_session);
+    }
+
+    /// `get_secret_request_by_info` and `save_changes` both need
+    /// `outgoing_key_requests` and `key_requests_by_info`; they must take them
+    /// in the same order, or they deadlock when they run concurrently.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_secret_request_lookup_does_not_deadlock_with_save_changes() {
+        use std::{
+            sync::{Arc, mpsc},
+            thread,
+            time::Duration,
+        };
+
+        use futures_executor::block_on;
+        use ruma::{TransactionId, events::secret::request::SecretName};
+
+        use crate::gossiping::{GossipRequest, SecretInfo};
+
+        // Long enough for a spawned thread to block on a contended lock.
+        const SETTLE: Duration = Duration::from_millis(200);
+        const DEADLINE: Duration = Duration::from_secs(10);
+
+        let store = Arc::new(MemoryStore::new());
+        let info = SecretInfo::SecretRequest(SecretName::RecoveryKey);
+        let request = GossipRequest {
+            request_recipient: user_id!("@alice:localhost").to_owned(),
+            request_id: TransactionId::new(),
+            info: info.clone(),
+            sent_out: false,
+        };
+
+        // The lookup only needs the second lock if the info is known already.
+        let known_request = GossipRequest { request_id: TransactionId::new(), ..request.clone() };
+        let changes = Changes { key_requests: vec![known_request], ..Default::default() };
+        block_on(store.save_changes(changes)).unwrap();
+
+        let (done_sender, done) = mpsc::channel();
+
+        // Hold the lock which both operations need, so that both of them are
+        // waiting for it at the same time.
+        let outgoing_key_requests = store.outgoing_key_requests.write();
+
+        // The threads are detached: if they deadlock, the test must fail instead
+        // of waiting for them.
+        thread::spawn({
+            let (store, request, done) = (store.clone(), request.clone(), done_sender.clone());
+            move || {
+                let changes = Changes { key_requests: vec![request], ..Default::default() };
+                block_on(store.save_changes(changes)).unwrap();
+                done.send("save_changes").unwrap();
+            }
+        });
+        thread::sleep(SETTLE);
+
+        thread::spawn({
+            let (store, info) = (store.clone(), info.clone());
+            move || {
+                block_on(store.get_secret_request_by_info(&info)).unwrap();
+                done_sender.send("get_secret_request_by_info").unwrap();
+            }
+        });
+        thread::sleep(SETTLE);
+
+        // The writer gets the lock first and continues to the second lock, which
+        // the lookup must not be holding.
+        drop(outgoing_key_requests);
+
+        for _ in 0..2 {
+            done.recv_timeout(DEADLINE)
+                .expect("save_changes and get_secret_request_by_info should not deadlock");
+        }
+
+        assert_eq!(block_on(store.get_secret_request_by_info(&info)).unwrap(), Some(request));
     }
 
     #[async_test]

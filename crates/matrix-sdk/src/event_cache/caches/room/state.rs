@@ -28,10 +28,7 @@ use eyeball::SharedObservable;
 use eyeball_im::VectorDiff;
 use matrix_sdk_base::{
     RoomInfoNotableUpdateReasons, apply_redaction,
-    event_cache::{
-        Event, Gap,
-        store::{EventCacheStoreError, EventCacheStoreLockGuard},
-    },
+    event_cache::{Event, Gap, store::EventCacheStoreLockGuard},
     linked_chunk::{
         ChunkContent, ChunkIdentifierGenerator, LinkedChunkId, OwnedLinkedChunkId, Position,
         Update, lazy_loader,
@@ -62,17 +59,14 @@ use super::{
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
             persistence::{
                 find_event, find_event_relations, find_event_with_relations,
-                load_last_chunk_and_metadata, send_updates_to_store,
+                is_undecodable_event_error, load_last_chunk_and_metadata, send_updates_to_store,
             },
             states::{ReloadPreprocessing, StateLockReadGuard, StateLockWriteGuard},
         },
         EventLocation, TimelineVectorDiffs,
         event_linked_chunk::EventLinkedChunk,
         pagination::SharedPaginationStatus,
-        read_receipts::{
-            MaybeReceiptEventContent, RoomReadReceiptEventFilter,
-            compute_unread_counts_with_carry_over,
-        },
+        read_receipts::{MaybeReceiptEventContent, RoomReceiptScope, compute_room_unread_counts},
         subscriber::SubscribersHandle,
     },
     RFindMapOutcome, RoomEventCacheUpdate, RoomEventCacheUpdateSender,
@@ -91,6 +85,7 @@ static NEXT_GAP_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct RoomEventCacheState {
     /// Whether thread support has been enabled for the event cache.
+    #[cfg(test)]
     pub enabled_thread_support: bool,
 
     /// The room this state relates to.
@@ -246,6 +241,7 @@ impl RoomEventCacheState {
 
         let mut state = RoomEventCacheState {
             own_user_id,
+            #[cfg(test)]
             enabled_thread_support,
             room_id,
             weak_room,
@@ -272,6 +268,12 @@ impl RoomEventCacheState {
         };
 
         state.rebuild_pending_redactions_with_store(&store_guard).await?;
+        state.room_linked_chunk.index_unread_events(
+            &state.room_id,
+            &state.own_user_id,
+            enabled_thread_support,
+            &store_guard,
+        );
 
         Ok(state)
     }
@@ -299,6 +301,7 @@ impl RoomEventCacheState {
             history_unloaded: self.history_unloaded,
             history_retained: self.history_retained,
             history_pinned: self.history_pins > 0,
+            unread_work: self.room_linked_chunk.unread_work(),
         }
     }
 
@@ -478,11 +481,7 @@ impl RoomEventCacheState {
                     // The target is stored but can't be decoded. Keep its
                     // redaction pending: failing here would fail every sync for
                     // this room.
-                    Err(EventCacheError::Storage(
-                        err @ (EventCacheStoreError::Encryption(_)
-                        | EventCacheStoreError::Serialization(_)
-                        | EventCacheStoreError::InvalidData { .. }),
-                    )) => {
+                    Err(err) if is_undecodable_event_error(&err) => {
                         error!("skipping a redacted event that can't be decoded: {err}");
                         continue;
                     }
@@ -1380,6 +1379,12 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             // render it (yet).
             //
             // We must do this _after_ persisting these events to storage.
+            //
+            // The unloaded chunks may hold unread events the counts cover:
+            // keep the counts partial so the next sync carries them over
+            // instead of recomputing from the smaller resident window (Koushi
+            // #1714).
+            self.state.unread_counts_partial = true;
             self.shrink_to_last_reloaded_chunk().await?;
         }
 
@@ -1495,25 +1500,38 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         let mut read_receipts = prev_read_receipts.clone();
 
         let client = room.client();
-        let event_filter =
-            RoomReadReceiptEventFilter::new(&self.state, client.state_store(), &self.store).await?;
+
+        let state = &mut *self.state;
 
         // #2614: once unloaded, the counts may cover events that are not
         // resident; a recount without a resident receipt must not drop them.
-        let carry_over = self
-            .state
+        let carry_over = state
             .unread_counts_partial
-            .then(|| if self.state.post_processing_live_sync_batch { batch } else { &[][..] });
-        let receipt_resident = compute_unread_counts_with_carry_over(
-            &self.state.own_user_id,
+            .then(|| if state.post_processing_live_sync_batch { batch } else { &[][..] });
+        let receipt_resident = compute_room_unread_counts(
+            &state.own_user_id,
             receipt_event,
-            &self.state.room_linked_chunk,
-            &event_filter,
+            state.room_linked_chunk.unread_index().expect("the room has an unread index"),
+            &self.store,
+            &RoomReceiptScope { room_id: &state.room_id, state_store: client.state_store() },
             &mut read_receipts,
-            self.state.back_pagination_queue.as_ref(),
+            state.back_pagination_queue.as_ref(),
             carry_over,
         )
+        .await?;
+
+        #[cfg(test)]
+        super::super::read_receipts::assert_same_as_full_computation(
+            state,
+            client.state_store(),
+            &self.store,
+            receipt_event,
+            carry_over,
+            &prev_read_receipts,
+            (&read_receipts, receipt_resident),
+        )
         .await;
+
         if receipt_resident {
             self.state.unread_counts_partial = false;
         }
@@ -1582,7 +1600,18 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         self.remember_redaction(event);
 
         // Replace the redacted event by a redacted form, if we knew about it.
-        let Some((location, mut target_event)) = self.find_event(&target_event_id).await? else {
+        let found = match self.find_event(&target_event_id).await {
+            Ok(found) => found,
+            // The target is stored but can't be decoded. Keep its redaction
+            // pending and let the sync continue: failing here would fail this
+            // sync, and every later one, for the room.
+            Err(err) if is_undecodable_event_error(&err) => {
+                error!("skipping a redacted event that can't be decoded: {err}");
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        let Some((location, mut target_event)) = found else {
             trace!("redacted event is missing from the linked chunk");
             return Ok(());
         };

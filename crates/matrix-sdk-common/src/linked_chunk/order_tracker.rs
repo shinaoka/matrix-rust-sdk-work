@@ -164,6 +164,15 @@ where
     }
 }
 
+impl<Item, Gap> Drop for OrderTracker<Item, Gap> {
+    fn drop(&mut self) {
+        // Otherwise the updates would wait for this reader forever.
+        if let Ok(mut updates) = self.updates.write() {
+            updates.remove_reader_token(self.token);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use assert_matches::assert_matches;

@@ -33,9 +33,13 @@ use tokio::{
 };
 use tracing::{Instrument as _, Span, debug, error, info, info_span, instrument, trace, warn};
 
+#[cfg(feature = "experimental-search")]
+use super::RoomSearchIndexing;
 use super::{
     AutoShrinkMessage, Caches, CachesByRoom, EventCacheInner, RoomEventCacheLinkedChunkUpdate,
 };
+#[cfg(feature = "experimental-search")]
+use crate::search_index::SearchIndexGuard;
 use crate::{
     client::WeakClient,
     event_cache::caches::room::LinkedChunkUpdateSender,
@@ -489,31 +493,102 @@ pub(super) async fn search_indexing_task(
     }
 }
 
+/// Commit a batch under the search-index writer lock.
+///
+/// Returns that lock, and how the room was classified for the commit, when the
+/// batch is settled. The caller acknowledges the batch before it releases the
+/// lock, so a policy update fenced on the lock never sees a batch settled under
+/// the previous policy that is still queued. `None` means that the batch must
+/// stay queued.
 #[cfg(feature = "experimental-search")]
-async fn index_live_events(
-    client: &crate::Client,
+async fn index_live_events<'a>(
+    client: &'a crate::Client,
     room_id: &RoomId,
     events: Vec<matrix_sdk_base::event_cache::Event>,
-) -> bool {
-    if events.is_empty() {
-        return true;
-    }
-    let Some(event_cache) = client.event_cache() else { return false };
-    let Some(room) = client.get_room(room_id) else { return false };
-    let Ok((room_cache, _drop_handles)) = event_cache.room(room_id).await else {
-        return false;
-    };
+) -> Option<(SearchIndexGuard<'a>, RoomSearchIndexing)> {
+    let event_cache = client.event_cache()?;
+    let room = client.get_room(room_id)?;
+    let (room_cache, _drop_handles) = event_cache.room(room_id).await.ok()?;
     let redaction_rules = room.clone_info().room_version_rules_or_default().redaction;
-    if client
-        .search_index()
-        .bulk_handle_timeline_event(events.into_iter(), &room_cache, room_id, &redaction_rules)
-        .await
-        .is_err()
-    {
-        warn!("Failed to commit a live search batch");
-        return false;
+    let policy = client.search_indexing_policy();
+    if policy.is_block_all() {
+        policy.mark_blocked_work();
+        policy.record_skipped_live_batch(events.len() as u64);
+        return None;
     }
-    true
+    let mut guard = client.search_index().lock().await;
+    // Classify again under the writer lock so a policy update fenced on the
+    // same lock cannot race a commit that checked before it.
+    let classified = policy.room(room_id);
+    let allow_new_content = match classified {
+        RoomSearchIndexing::Allowed => true,
+        RoomSearchIndexing::Excluded => false,
+        RoomSearchIndexing::Held => {
+            drop(guard);
+            policy.mark_blocked_work();
+            policy.record_skipped_live_batch(events.len() as u64);
+            return None;
+        }
+    };
+    if !allow_new_content {
+        // The room was disabled after this batch was admitted: the writer below
+        // keeps only its corrections.
+        let skipped = events
+            .iter()
+            .filter(|event| !crate::search_index::is_timeline_search_correction(event))
+            .count() as u64;
+        if skipped > 0 {
+            policy.record_skipped_live_batch(skipped);
+        }
+    }
+    let result = guard
+        .bulk_handle_timeline_event_with_policy(
+            events.into_iter(),
+            &room_cache,
+            room_id,
+            &redaction_rules,
+            allow_new_content,
+        )
+        .await;
+    if result.is_err() {
+        warn!("Failed to commit a live search batch");
+        return None;
+    }
+    Some((guard, classified))
+}
+
+/// Acknowledge the deferred messages of a room up to `through`, and return how
+/// many that removed. `None` means that they stay queued.
+///
+/// `settled_as` is how the room was classified when the caller settled them.
+/// The policy may have changed since, so the room is classified once more, and
+/// the policy cannot change between that and the end of the acknowledgement: no
+/// message is acknowledged under a hold, and none that was left out of the
+/// index is acknowledged once its room is allowed again.
+#[cfg(feature = "experimental-search")]
+async fn acknowledge_deferred_search(
+    client: &crate::Client,
+    _index: &SearchIndexGuard<'_>,
+    room_id: &RoomId,
+    through: i64,
+    settled_as: RoomSearchIndexing,
+) -> super::Result<Option<u64>> {
+    use matrix_sdk_base::event_cache::store::EventCacheStoreLockState;
+
+    let policy = client.search_indexing_policy();
+    let _pin = policy.pin().await;
+    match (policy.room(room_id), settled_as) {
+        (RoomSearchIndexing::Held, _) => {
+            policy.mark_blocked_work();
+            return Ok(None);
+        }
+        (RoomSearchIndexing::Allowed, RoomSearchIndexing::Allowed)
+        | (RoomSearchIndexing::Excluded, _) => {}
+        (RoomSearchIndexing::Allowed, _) => return Ok(None),
+    }
+    let (EventCacheStoreLockState::Clean(store) | EventCacheStoreLockState::Dirty(store)) =
+        client.event_cache_store().lock().await?;
+    Ok(Some(store.acknowledge_deferred_search(room_id, through).await?))
 }
 
 #[cfg(feature = "experimental-search")]
@@ -541,6 +616,37 @@ async fn drain_due_search_rooms(
         if room.state() != crate::RoomState::Joined {
             continue;
         }
+        let indexing_policy = client.search_indexing_policy();
+        match indexing_policy.room(&pending.room_id) {
+            RoomSearchIndexing::Allowed => {}
+            RoomSearchIndexing::Held => {
+                // Keep the durable queue intact until the embedder resolves the
+                // exact disabled set; it must not be dropped for rooms that are
+                // actually enabled.
+                indexing_policy.mark_blocked_work();
+                continue;
+            }
+            RoomSearchIndexing::Excluded => {
+                // Disabled rooms keep no unbounded deferred tail: drop the
+                // queued roots and let the durable crawl checkpoint catch them
+                // up after the room is enabled again (#2780). The writer lock
+                // orders the drop with policy updates; a room that is no longer
+                // excluded once it is taken keeps its queue for the next pass.
+                let guard = client.search_index().lock().await;
+                if let Some(dropped) = acknowledge_deferred_search(
+                    client,
+                    &guard,
+                    &pending.room_id,
+                    pending.through,
+                    RoomSearchIndexing::Excluded,
+                )
+                .await?
+                {
+                    indexing_policy.record_skipped_live_batch(dropped);
+                }
+                continue;
+            }
+        }
         let delay = if room.is_low_priority() { policy.low_priority } else { policy.normal };
         if u128::from(now.saturating_sub(pending.first_pending_ms)) < delay.as_millis() {
             continue;
@@ -560,13 +666,20 @@ async fn drain_due_search_rooms(
                     .await?
             };
             let Some(page) = page else { break };
-            if !index_live_events(client, &pending.room_id, page.events).await {
+            let Some((guard, settled_as)) =
+                index_live_events(client, &pending.room_id, page.events).await
+            else {
                 break;
-            }
-            let (EventCacheStoreLockState::Clean(store) | EventCacheStoreLockState::Dirty(store)) =
-                store_lock.lock().await?;
-            store.acknowledge_deferred_search(&pending.room_id, page.through).await?;
-            if page.through == pending.through {
+            };
+            let acknowledged = acknowledge_deferred_search(
+                client,
+                &guard,
+                &pending.room_id,
+                page.through,
+                settled_as,
+            )
+            .await?;
+            if acknowledged.is_none() || page.through == pending.through {
                 break;
             }
         }

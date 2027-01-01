@@ -31,9 +31,10 @@ use ruma::{
     room_version_rules::RedactionRules,
     serde::Raw,
 };
+use tracing::error;
 
 use super::{
-    super::{Result, states::StateLockReadGuard},
+    super::{Result, persistence::is_undecodable_event_error, states::StateLockReadGuard},
     read_receipts::MaybeReceiptEventContent,
     room::RoomEventCacheState,
     thread::ThreadEventCacheState,
@@ -145,27 +146,47 @@ pub async fn aggregate_timeline_and_read_receipts_for_threads<'sync, 'state>(
                 // Otherwise, this event might be a redaction that applies to a thread.
                 else if let Some(redaction_target) =
                     extract_redaction_target(event.raw(), redaction_rules)
-                    && match &maybe_room {
-                        Some(room) => room.find_event(&redaction_target).await?.is_some(),
-                        None => false,
-                    }
                 {
-                    // The redacted event exists (in the room, because it
-                    // contains _all_ the events) **but** the event has been
-                    // redacted (in the room). It's no more possible to extract
-                    // its thread root (because this information has been
-                    // removed).
-                    //
-                    // But we need to know if the event is part of a thread to
-                    // apply the redaction in the thread too. No other choice
-                    // than doing a full search…
-
+                    let room_has_target = match &maybe_room {
+                        Some(room) => match room.find_event(&redaction_target).await {
+                            Ok(found) => found.is_some(),
+                            Err(err) if is_undecodable_event_error(&err) => {
+                                error!("skipping a redaction target that can't be decoded: {err}");
+                                false
+                            }
+                            Err(err) => return Err(err),
+                        },
+                        None => false,
+                    };
                     let mut associated_thread_root = None;
+                    if room_has_target {
+                        // The redacted event exists (in the room, because it
+                        // contains _all_ the events) **but** the event has been
+                        // redacted (in the room). It's no more possible to
+                        // extract its thread root (because this information has
+                        // been removed).
+                        //
+                        // But we need to know if the event is part of a thread
+                        // to apply the redaction in the thread too. No other
+                        // choice than doing a full search…
 
-                    for thread in existing_threads.values() {
-                        if thread.find_event(&redaction_target).await?.is_some() {
-                            associated_thread_root = Some(thread.thread_id.clone());
-                            break;
+                        for thread in existing_threads.values() {
+                            let thread_has_target = match thread.find_event(&redaction_target).await
+                            {
+                                Ok(found) => found.is_some(),
+                                Err(err) if is_undecodable_event_error(&err) => {
+                                    error!(
+                                        "skipping a redaction target that can't be decoded: \
+                                             {err}"
+                                    );
+                                    false
+                                }
+                                Err(err) => return Err(err),
+                            };
+                            if thread_has_target {
+                                associated_thread_root = Some(thread.thread_id.clone());
+                                break;
+                            }
                         }
                     }
 

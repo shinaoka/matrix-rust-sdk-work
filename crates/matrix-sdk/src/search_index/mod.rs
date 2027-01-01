@@ -525,6 +525,69 @@ impl SearchIndexGuard<'_> {
         let operations = parse_timeline_events(events, room_cache, redaction_rules).await?;
         self.bulk_execute(operations, room_id)
     }
+
+    /// Run the batch with new searchable content allowed or suppressed.
+    ///
+    /// When `allow_new_content` is false (a locally disabled room, #2780),
+    /// additions are dropped and edits are reduced to removals of their target
+    /// so previously committed results for unchanged messages stay, obsolete
+    /// content is removed, and no new searchable content is written.
+    pub async fn bulk_handle_timeline_event_with_policy<T>(
+        &mut self,
+        events: T,
+        room_cache: &RoomEventCache,
+        room_id: &RoomId,
+        redaction_rules: &RedactionRules,
+        allow_new_content: bool,
+    ) -> Result<(), IndexError>
+    where
+        T: Iterator<Item = TimelineEvent>,
+    {
+        let events: Vec<_> = if allow_new_content {
+            events.collect()
+        } else {
+            // Only corrections (redactions and replacement edits) may change
+            // the index while a room is disabled. Ordinary root refreshes and
+            // replays must not remove a retained document.
+            events.filter(is_timeline_search_correction).collect()
+        };
+        let operations =
+            parse_timeline_events(events.into_iter(), room_cache, redaction_rules).await?;
+        let operations = if allow_new_content {
+            operations
+        } else {
+            operations
+                .into_iter()
+                .filter_map(|operation| match operation {
+                    RoomIndexOperation::Add(_) | RoomIndexOperation::Noop => None,
+                    RoomIndexOperation::Remove(id) => Some(RoomIndexOperation::Remove(id)),
+                    RoomIndexOperation::Edit(id, _) => Some(RoomIndexOperation::Remove(id)),
+                })
+                .collect()
+        };
+        if operations.is_empty() {
+            return Ok(());
+        }
+        self.bulk_execute(operations, room_id)
+    }
+}
+
+/// Whether a timeline event is a correction (redaction or replacement edit)
+/// rather than a new searchable root.
+pub(crate) fn is_timeline_search_correction(event: &TimelineEvent) -> bool {
+    if event.kind.is_utd() {
+        return false;
+    }
+    let Ok(AnySyncTimelineEvent::MessageLike(message)) = event.raw().deserialize() else {
+        return false;
+    };
+    match message {
+        AnySyncMessageLikeEvent::RoomRedaction(_) => true,
+        AnySyncMessageLikeEvent::RoomMessage(message) => message
+            .as_original()
+            .is_some_and(|m| matches!(m.content.relates_to, Some(Relation::Replacement(_)))),
+        _ => false,
+    }
 }
 
 /// Derive the [`RoomIndexOperation`]s to execute for the given events.

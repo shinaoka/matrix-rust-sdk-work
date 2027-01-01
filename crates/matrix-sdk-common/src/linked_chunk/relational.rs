@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modified for the Koushi desktop fork (#2783 position-bounded persisted chunk
+// reads); see docs/upstream/matrix-rust-sdk-feedback.md in the Koushi
+// repository.
+
 //! Implementation for a _relational linked chunk_, see
 //! [`RelationalLinkedChunk`].
 
@@ -260,7 +264,7 @@ where
                     let existing = self
                         .items_chunks
                         .iter_mut()
-                        .find(|item| item.position == at)
+                        .find(|row| row.linked_chunk_id == linked_chunk_id && row.position == at)
                         .expect("trying to replace at an unknown position");
                     assert!(
                         matches!(existing.item, Either::Item(..)),
@@ -669,6 +673,39 @@ where
         // Build the chunk.
         load_raw_chunk(self, chunk_row, linked_chunk_id).map(Some)
     }
+
+    /// Load one chunk, keeping only items whose persisted position is strictly
+    /// less than `before_position`. Gap chunks are returned unchanged.
+    pub fn load_chunk_before_position(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_identifier: ChunkIdentifier,
+        before_position: u64,
+    ) -> Result<Option<RawChunk<Item, Gap>>, String> {
+        let Some(chunk_row) = self.chunks.iter().find(|chunk_row| {
+            chunk_row.linked_chunk_id == linked_chunk_id && chunk_row.chunk == chunk_identifier
+        }) else {
+            return Ok(None);
+        };
+
+        load_raw_chunk_before_position(self, chunk_row, linked_chunk_id, before_position).map(Some)
+    }
+
+    /// Whether a chunk has an item at a persisted position strictly greater
+    /// than `after_position`.
+    pub fn chunk_has_events_after_position(
+        &self,
+        linked_chunk_id: LinkedChunkId<'_>,
+        chunk_identifier: ChunkIdentifier,
+        after_position: u64,
+    ) -> bool {
+        self.items_chunks.iter().any(|item_row| {
+            item_row.linked_chunk_id == linked_chunk_id
+                && item_row.position.chunk_identifier() == chunk_identifier
+                && matches!(item_row.item, Either::Item(_))
+                && (item_row.position.index() as u64) > after_position
+        })
+    }
 }
 
 impl<ItemId, Item, Gap> Default for RelationalLinkedChunk<ItemId, Item, Gap>
@@ -689,6 +726,22 @@ fn load_raw_chunk<ItemId, Item, Gap>(
     relational_linked_chunk: &RelationalLinkedChunk<ItemId, Item, Gap>,
     chunk_row: &ChunkRow,
     linked_chunk_id: LinkedChunkId<'_>,
+) -> Result<RawChunk<Item, Gap>, String>
+where
+    Item: Clone,
+    Gap: Clone,
+    ItemId: Hash + PartialEq + Eq + Ord,
+{
+    load_raw_chunk_before_position(relational_linked_chunk, chunk_row, linked_chunk_id, u64::MAX)
+}
+
+/// Loads a single chunk, keeping items with a stored position strictly less
+/// than `before_position`.
+fn load_raw_chunk_before_position<ItemId, Item, Gap>(
+    relational_linked_chunk: &RelationalLinkedChunk<ItemId, Item, Gap>,
+    chunk_row: &ChunkRow,
+    linked_chunk_id: LinkedChunkId<'_>,
+    before_position: u64,
 ) -> Result<RawChunk<Item, Gap>, String>
 where
     Item: Clone,
@@ -724,7 +777,10 @@ where
             for item_row in items {
                 match &item_row.item {
                     Either::Item(item_id) => {
-                        collected_items.push((item_id, item_row.position.index()))
+                        let index = item_row.position.index();
+                        if (index as u64) < before_position {
+                            collected_items.push((item_id, index));
+                        }
                     }
 
                     Either::Gap(_) => {
@@ -871,7 +927,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use assert_matches::assert_matches;
-    use ruma::room_id;
+    use ruma::{event_id, room_id};
 
     use super::{super::lazy_loader::from_all_chunks, ChunkIdentifier as CId, *};
 
@@ -1092,7 +1148,8 @@ mod tests {
                         at: Position::new(CId::new(0), 0),
                         items: vec!['a', 'b', 'c'],
                     },
-                    // new chunk (to test new items are pushed in the correct chunk)
+                    // new chunk (to test new items are pushed in the correct
+                    // chunk)
                     Update::NewItemsChunk {
                         previous: Some(CId::new(0)),
                         new: CId::new(1),
@@ -1594,6 +1651,57 @@ mod tests {
                 },
             ],
         );
+    }
+
+    #[test]
+    fn test_replace_item_only_in_the_requested_linked_chunk() {
+        let room_id = room_id!("!r0:matrix.org");
+        let room_chunk_id = OwnedLinkedChunkId::Room(room_id.to_owned());
+        let thread_chunk_id =
+            OwnedLinkedChunkId::Thread(room_id.to_owned(), event_id!("$thread").to_owned());
+
+        let mut relational_linked_chunk = RelationalLinkedChunk::<_, char, ()>::new();
+
+        // Push the thread first, so that its rows precede the room's rows in
+        // `items_chunks` for the same positions.
+        relational_linked_chunk
+            .apply_updates(
+                thread_chunk_id.as_ref(),
+                vec![
+                    Update::NewItemsChunk { previous: None, new: CId::new(0), next: None },
+                    Update::PushItems {
+                        at: Position::new(CId::new(0), 0),
+                        items: vec!['x', 'y', 'z'],
+                    },
+                ],
+            )
+            .unwrap();
+
+        relational_linked_chunk
+            .apply_updates(
+                room_chunk_id.as_ref(),
+                vec![
+                    Update::NewItemsChunk { previous: None, new: CId::new(0), next: None },
+                    Update::PushItems {
+                        at: Position::new(CId::new(0), 0),
+                        items: vec!['a', 'b', 'c'],
+                    },
+                    Update::ReplaceItem { at: Position::new(CId::new(0), 1), item: 'B' },
+                ],
+            )
+            .unwrap();
+
+        let item_at = |linked_chunk_id: &OwnedLinkedChunkId, position: Position| {
+            &relational_linked_chunk
+                .items_chunks
+                .iter()
+                .find(|row| row.linked_chunk_id == *linked_chunk_id && row.position == position)
+                .unwrap()
+                .item
+        };
+
+        assert_eq!(item_at(&room_chunk_id, Position::new(CId::new(0), 1)), &Either::Item('B'));
+        assert_eq!(item_at(&thread_chunk_id, Position::new(CId::new(0), 1)), &Either::Item('y'));
     }
 
     #[test]

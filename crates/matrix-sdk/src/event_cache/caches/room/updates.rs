@@ -25,6 +25,8 @@ use ruma::{
 use tokio::sync::broadcast::{Receiver, Sender};
 
 use super::super::TimelineVectorDiffs;
+#[cfg(feature = "experimental-search")]
+use crate::{event_cache::RoomSearchIndexing, search_index::is_timeline_search_correction};
 
 /// An update related to events happened in a room.
 #[derive(Debug, Clone)]
@@ -132,6 +134,8 @@ pub struct LinkedChunkUpdateSender {
     defer_search: bool,
     #[cfg(feature = "experimental-search")]
     search_index_sender: tokio::sync::mpsc::UnboundedSender<(OwnedRoomId, Vec<Event>)>,
+    #[cfg(feature = "experimental-search")]
+    search_indexing_policy: Option<std::sync::Arc<super::super::super::SearchIndexingPolicy>>,
 }
 
 impl LinkedChunkUpdateSender {
@@ -146,7 +150,18 @@ impl LinkedChunkUpdateSender {
             defer_search: false,
             #[cfg(feature = "experimental-search")]
             search_index_sender,
+            #[cfg(feature = "experimental-search")]
+            search_indexing_policy: None,
         }
+    }
+
+    #[cfg(feature = "experimental-search")]
+    pub(crate) fn with_search_indexing_policy(
+        mut self,
+        policy: std::sync::Arc<super::super::super::SearchIndexingPolicy>,
+    ) -> Self {
+        self.search_indexing_policy = Some(policy);
+        self
     }
 
     #[cfg(feature = "experimental-search")]
@@ -185,6 +200,30 @@ impl LinkedChunkUpdateSender {
     /// Send events of a room to the search index only.
     #[cfg(feature = "experimental-search")]
     pub fn send_to_search_index(&self, room_id: OwnedRoomId, events: Vec<Event>) {
+        if events.is_empty() {
+            return;
+        }
+        let events = match self.search_indexing_policy.as_ref() {
+            Some(policy) => match policy.room(&room_id) {
+                RoomSearchIndexing::Held => {
+                    policy.mark_blocked_work();
+                    policy.record_skipped_live_batch(events.len() as u64);
+                    return;
+                }
+                RoomSearchIndexing::Allowed => events,
+                RoomSearchIndexing::Excluded => {
+                    let total = events.len() as u64;
+                    let corrections: Vec<_> =
+                        events.into_iter().filter(is_timeline_search_correction).collect();
+                    let dropped = total.saturating_sub(corrections.len() as u64);
+                    if dropped > 0 {
+                        policy.record_skipped_live_batch(dropped);
+                    }
+                    corrections
+                }
+            },
+            None => events,
+        };
         if !events.is_empty() {
             let _ = self.search_index_sender.send((room_id, events));
         }

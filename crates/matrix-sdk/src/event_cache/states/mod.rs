@@ -263,6 +263,7 @@ impl StateLock {
                 counters.chunks = counters.chunks.saturating_add(room_counters.chunks);
                 counters.events = counters.events.saturating_add(room_counters.events);
                 counters.gap_chunks = counters.gap_chunks.saturating_add(room_counters.gap_chunks);
+                counters.unread_work.add(&room_counters.unread_work);
                 if room_counters.subscribers == 0 {
                     counters.zero_subscriber_rooms += 1;
                     if room_counters.events > 0 {

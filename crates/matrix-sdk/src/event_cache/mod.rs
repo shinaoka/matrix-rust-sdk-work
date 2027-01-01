@@ -28,13 +28,13 @@
 #![forbid(missing_docs)]
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     num::NonZeroUsize,
     ops::Deref,
     sync::{
         Arc, OnceLock, RwLock as StdRwLock, RwLockReadGuard, RwLockWriteGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -382,6 +382,34 @@ impl fmt::Debug for EventCache {
     }
 }
 
+/// Content-free, cumulative work done to keep the unread counts of the rooms
+/// (Koushi #2724). It counts operations, not time.
+///
+/// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EventCacheUnreadWork {
+    /// Events whose content was parsed: once when an event becomes resident or
+    /// is replaced, and once when it's added to partial counts.
+    pub events_parsed: u64,
+    /// Resident events whose facts were visited to select a receipt, to count
+    /// after it, or to apply the classification of a relation target.
+    pub events_visited: u64,
+    /// Relation targets looked up in the store.
+    pub target_lookups: u64,
+    /// Times the index had to start again from the resident events, because it
+    /// didn't match them anymore.
+    pub rebuilds: u64,
+}
+
+impl EventCacheUnreadWork {
+    fn add(&mut self, other: &Self) {
+        self.events_parsed += other.events_parsed;
+        self.events_visited += other.events_visited;
+        self.target_lookups += other.target_lookups;
+        self.rebuilds += other.rebuilds;
+    }
+}
+
 /// Content-free counts of one room's resident room-timeline linked chunk.
 ///
 /// Covers the in-memory linked chunk only; thread, pinned-events and
@@ -405,6 +433,8 @@ pub struct EventCacheRoomMemoryCounters {
     /// #2614: embedder work holds at least one pin on this room's resident
     /// history (it never unloads while pinned).
     pub history_pinned: bool,
+    /// #2724: work done for the unread counts since the room was opened.
+    pub unread_work: EventCacheUnreadWork,
 }
 
 /// Content-free aggregate snapshot of the event cache's resident room-timeline
@@ -454,6 +484,169 @@ pub struct EventCacheMemoryDiagnostics {
     pub history_unloads: u64,
     /// #2614: lifetime count of rehydrations from the store after an unload.
     pub history_rehydrations: u64,
+    /// #2724: work done for the unread counts of those rooms since they were
+    /// opened.
+    pub unread_work: EventCacheUnreadWork,
+}
+
+/// Local per-room search-indexing gate (#2780).
+///
+/// The embedder updates the disabled room set as its local preference and
+/// Space graph change. Live indexing drops newly searchable roots while a room
+/// is disabled, still applying redactions (and converting edits to removals so
+/// obsolete content stays absent), while the crawler checks the same policy
+/// under the index writer lock before committing a page.
+#[cfg(feature = "experimental-search")]
+#[derive(Debug, Default)]
+pub struct SearchIndexingPolicy {
+    /// One lock for the hold and the disabled rooms, so no reader can combine
+    /// the hold of one policy with the rooms of another.
+    state: StdRwLock<SearchIndexingState>,
+    /// Held while `state` changes, and by the search worker from its last look
+    /// at a room until it has acknowledged that room's deferred messages.
+    ///
+    /// A leaf lock for whoever changes the policy. The worker takes it after
+    /// the index writer lock and before the event cache store lock.
+    acknowledgement: tokio::sync::Mutex<()>,
+    blocked_work: AtomicBool,
+    rejected_crawl_pages: AtomicU64,
+    skipped_live_batches: AtomicU64,
+    skipped_live_events: AtomicU64,
+}
+
+#[cfg(feature = "experimental-search")]
+#[derive(Debug, Default)]
+struct SearchIndexingState {
+    block_all: bool,
+    disabled_rooms: HashSet<OwnedRoomId>,
+}
+
+/// What the policy says about one room at one moment.
+#[cfg(feature = "experimental-search")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RoomSearchIndexing {
+    /// New content is indexed.
+    Allowed,
+    /// The room is disabled by name: its deferred messages may be dropped.
+    Excluded,
+    /// The hold is active: nothing is indexed and every queue is kept.
+    Held,
+}
+
+/// Content-free aggregate counters for the local search-indexing policy
+/// (#2780).
+#[cfg(feature = "experimental-search")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SearchIndexingPolicyDiagnostics {
+    /// Rooms whose effective local indexing policy is disabled.
+    pub excluded_rooms: u64,
+    /// Crawl pages rejected because the room became disabled before commit.
+    pub rejected_crawl_pages: u64,
+    /// Live search batches whose new content was skipped while disabled.
+    pub skipped_live_batches: u64,
+    /// Live timeline events whose new content was skipped while disabled.
+    pub skipped_live_events: u64,
+}
+
+#[cfg(feature = "experimental-search")]
+impl SearchIndexingPolicy {
+    /// A policy without disabled rooms, held from the start if `block_all`.
+    pub(crate) fn new(block_all: bool) -> Self {
+        Self {
+            state: StdRwLock::new(SearchIndexingState { block_all, ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
+    /// Replace the disabled-room set and clear the conservative startup hold.
+    ///
+    /// Waits for an acknowledgement in progress, like [`Self::set_block_all`].
+    pub async fn set_disabled_rooms(&self, rooms: impl IntoIterator<Item = OwnedRoomId>) {
+        let disabled_rooms = rooms.into_iter().collect();
+        let _acknowledgement = self.acknowledgement.lock().await;
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) =
+            SearchIndexingState { block_all: false, disabled_rooms };
+    }
+
+    /// Hold all new searchable content until the joined Space graph is known.
+    ///
+    /// Waits for an acknowledgement in progress. Once this returns, no deferred
+    /// message is acknowledged until the hold is cleared.
+    pub async fn set_block_all(&self, block: bool) {
+        let _acknowledgement = self.acknowledgement.lock().await;
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.block_all = block;
+        if block {
+            state.disabled_rooms.clear();
+        }
+    }
+
+    /// Keep the policy as it is until the guard is dropped, so that what
+    /// [`Self::room`] says still applies when the caller acts on it.
+    pub(crate) async fn pin(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.acknowledgement.lock().await
+    }
+
+    /// Whether the conservative startup hold is active.
+    pub fn is_block_all(&self) -> bool {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).block_all
+    }
+
+    /// Remember that live or deferred work was skipped while the startup hold
+    /// was active, so the embedder can schedule a catch-up after release.
+    pub fn mark_blocked_work(&self) {
+        self.blocked_work.store(true, Ordering::Release);
+    }
+
+    /// Take and clear whether work was skipped while the startup hold was
+    /// active.
+    pub fn take_blocked_work(&self) -> bool {
+        self.blocked_work.swap(false, Ordering::AcqRel)
+    }
+
+    /// Whether new searchable content may be indexed for `room_id`.
+    pub fn allows_room(&self, room_id: &RoomId) -> bool {
+        self.room(room_id) == RoomSearchIndexing::Allowed
+    }
+
+    /// Classify `room_id` from one snapshot of the policy. A caller that acts
+    /// on more than one answer must ask once and keep the result.
+    pub(crate) fn room(&self, room_id: &RoomId) -> RoomSearchIndexing {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if state.block_all {
+            RoomSearchIndexing::Held
+        } else if state.disabled_rooms.contains(room_id) {
+            RoomSearchIndexing::Excluded
+        } else {
+            RoomSearchIndexing::Allowed
+        }
+    }
+
+    /// Count one crawl page whose new content was rejected by this policy.
+    pub fn record_rejected_crawl_page(&self) {
+        self.rejected_crawl_pages.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count a live batch whose new content was skipped by this policy.
+    pub fn record_skipped_live_batch(&self, events: u64) {
+        self.skipped_live_batches.fetch_add(1, Ordering::Relaxed);
+        self.skipped_live_events.fetch_add(events, Ordering::Relaxed);
+    }
+
+    /// Snapshot the content-free policy counters.
+    pub fn diagnostics(&self) -> SearchIndexingPolicyDiagnostics {
+        SearchIndexingPolicyDiagnostics {
+            excluded_rooms: self
+                .state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .disabled_rooms
+                .len() as u64,
+            rejected_crawl_pages: self.rejected_crawl_pages.load(Ordering::Relaxed),
+            skipped_live_batches: self.skipped_live_batches.load(Ordering::Relaxed),
+            skipped_live_events: self.skipped_live_events.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// How long the search worker coalesces newly received room messages.
@@ -481,6 +674,9 @@ impl EventCache {
             #[cfg(feature = "experimental-search")]
             search_index_sender,
         );
+        #[cfg(feature = "experimental-search")]
+        let linked_chunk_update_sender = linked_chunk_update_sender
+            .with_search_indexing_policy(client.search_indexing_policy.clone());
 
         #[cfg(feature = "experimental-search")]
         let linked_chunk_update_sender =
@@ -1018,10 +1214,11 @@ impl EventCacheInner {
         for (room_id, left_room_update) in updates.left {
             trace!(?room_id, "Handling a `LeftRoomUpdate`");
 
-            self.all_caches_for_room(&room_id)
-                .await?
-                .handle_left_room_update(left_room_update)
-                .await?;
+            let Some(caches) = self.all_caches_for_synced_room(&room_id).await? else {
+                continue;
+            };
+            caches.handle_left_room_update(left_room_update).await?;
+            drop(caches);
             // #2614: sync work for an unretained room is transient. A failed
             // unload must not drop the rest of the sync response.
             if let Err(err) = self.state.unload_unretained_history(Some(&room_id)).await {
@@ -1033,10 +1230,11 @@ impl EventCacheInner {
         for (room_id, joined_room_update) in updates.joined {
             trace!(?room_id, "Handling a `JoinedRoomUpdate`");
 
-            self.all_caches_for_room(&room_id)
-                .await?
-                .handle_joined_room_update(joined_room_update)
-                .await?;
+            let Some(caches) = self.all_caches_for_synced_room(&room_id).await? else {
+                continue;
+            };
+            caches.handle_joined_room_update(joined_room_update).await?;
+            drop(caches);
             // #2614: sync work for an unretained room is transient, also when
             // the room never had a subscriber whose drop would shrink it. A
             // failed unload must not drop the rest of the sync response.
@@ -1051,6 +1249,34 @@ impl EventCacheInner {
         // events, which is not handled by the Event Cache for the moment.
 
         Ok(())
+    }
+
+    /// Same as [`Self::all_caches_for_room`], for a room named by a sync
+    /// response: returns `None` if the client doesn't know the room.
+    ///
+    /// The receipts and typing extensions of sliding sync are independent of
+    /// the rooms of the response, so a server can name a room there that the
+    /// client has never been told about. Failing for it would fail the whole
+    /// response: the other rooms' updates would be skipped, the sync position
+    /// would not move, and the server would send the same response again.
+    ///
+    /// Any other error, including a missing cache for a room the client does
+    /// know, is still returned.
+    async fn all_caches_for_synced_room(
+        &self,
+        room_id: &RoomId,
+    ) -> Result<Option<OwnedRwLockReadGuard<CachesByRoom, Caches>>> {
+        match self.all_caches_for_room(room_id).await {
+            Ok(caches) => Ok(Some(caches)),
+            Err(EventCacheError::RoomNotFound { .. })
+                if self.client.get().is_some_and(|client| client.get_room(room_id).is_none()) =>
+            {
+                // No identifier here: this ends up in diagnostics.
+                warn!("Ignoring a sync update for an unknown room");
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Return all the event caches associated to a specific room.
@@ -1145,7 +1371,7 @@ mod tests {
         event_cache::store::{EventCacheStore, MemoryStore},
         linked_chunk::{ChunkIdentifier, LinkedChunkId, Position, Update},
         store::StoreConfig,
-        sync::{JoinedRoomUpdate, RoomUpdates, Timeline},
+        sync::{JoinedRoomUpdate, LeftRoomUpdate, RoomUpdates, Timeline},
     };
     use matrix_sdk_test::{
         JoinedRoomBuilder, SyncResponseBuilder, async_test, event_factory::EventFactory,
@@ -1290,6 +1516,50 @@ mod tests {
         // Retrieving the event with id3 from the room which doesn't contain it
         // will fail…
         assert!(room_event_cache.find_event(eid3).await.unwrap().is_none());
+    }
+
+    /// Koushi #2894: an update for a room the client doesn't know must not
+    /// prevent the other rooms from receiving theirs.
+    #[async_test]
+    async fn test_room_updates_skip_unknown_rooms_only() {
+        let client = logged_in_client(None).await;
+        // Sorted before the known rooms, so it is handled first.
+        let unknown = room_id!("!a-unknown:saucisse.bzh");
+        let joined = room_id!("!b-joined:saucisse.bzh");
+        let left = room_id!("!c-left:saucisse.bzh");
+
+        client.base_client().get_or_create_room(joined, RoomState::Joined);
+        client.base_client().get_or_create_room(left, RoomState::Left);
+
+        let event_cache = client.event_cache().unwrap();
+        let f = EventFactory::new().sender(user_id!("@ben:saucisse.bzh"));
+        let timeline = |room_id, event_id| Timeline {
+            events: vec![f.text_msg("hey").room(room_id).event_id(event_id).into()],
+            ..Default::default()
+        };
+
+        let mut updates = RoomUpdates::default();
+        updates.joined.insert(unknown.to_owned(), JoinedRoomUpdate::default());
+        updates.joined.insert(
+            joined.to_owned(),
+            JoinedRoomUpdate { timeline: timeline(joined, event_id!("$1")), ..Default::default() },
+        );
+        updates.left.insert(unknown.to_owned(), LeftRoomUpdate::default());
+        updates.left.insert(
+            left.to_owned(),
+            LeftRoomUpdate { timeline: timeline(left, event_id!("$2")), ..Default::default() },
+        );
+
+        event_cache.inner.handle_room_updates(updates).await.unwrap();
+
+        for (room_id, event_id) in [(joined, event_id!("$1")), (left, event_id!("$2"))] {
+            let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+            assert!(room_event_cache.find_event(event_id).await.unwrap().is_some());
+        }
+
+        // Skipping the update doesn't create anything for the unknown room.
+        assert!(client.get_room(unknown).is_none());
+        assert_matches!(event_cache.room(unknown).await, Err(EventCacheError::RoomNotFound { .. }));
     }
 
     #[async_test]
@@ -1648,5 +1918,118 @@ mod tests {
 
         // Creating room B's caches again works.
         event_cache.room(room_id_b).await.unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "experimental-search"))]
+mod search_indexing_policy_tests {
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use futures_executor::block_on;
+    use futures_util::FutureExt as _;
+    use ruma::room_id;
+
+    use super::{RoomSearchIndexing, SearchIndexingPolicy};
+
+    #[test]
+    fn a_policy_can_be_held_from_the_start() {
+        let room = room_id!("!room:example.invalid");
+        assert_eq!(SearchIndexingPolicy::new(true).room(room), RoomSearchIndexing::Held);
+        assert_eq!(SearchIndexingPolicy::new(false).room(room), RoomSearchIndexing::Allowed);
+    }
+
+    /// What the worker read under the pin stays true until it drops the pin.
+    #[test]
+    fn a_pinned_policy_does_not_change() {
+        let policy = SearchIndexingPolicy::default();
+        let room = room_id!("!pinned:example.invalid");
+        policy.set_disabled_rooms([room.to_owned()]).now_or_never().unwrap();
+
+        let pin = policy.pin().now_or_never().unwrap();
+        let mut hold = Box::pin(policy.set_block_all(true));
+        assert!(hold.as_mut().now_or_never().is_none());
+        assert_eq!(policy.room(room), RoomSearchIndexing::Excluded);
+        drop(pin);
+        hold.now_or_never().unwrap();
+        assert_eq!(policy.room(room), RoomSearchIndexing::Held);
+
+        let pin = policy.pin().now_or_never().unwrap();
+        let mut release = Box::pin(policy.set_disabled_rooms([]));
+        assert!(release.as_mut().now_or_never().is_none());
+        assert_eq!(policy.room(room), RoomSearchIndexing::Held);
+        drop(pin);
+        release.now_or_never().unwrap();
+        assert_eq!(policy.room(room), RoomSearchIndexing::Allowed);
+    }
+
+    #[test]
+    fn a_hold_is_never_an_exclusion() {
+        let policy = SearchIndexingPolicy::default();
+        let excluded = room_id!("!excluded:example.invalid");
+        let other = room_id!("!other:example.invalid");
+        assert_eq!(policy.room(excluded), RoomSearchIndexing::Allowed);
+
+        block_on(policy.set_disabled_rooms([excluded.to_owned()]));
+        assert_eq!(policy.room(excluded), RoomSearchIndexing::Excluded);
+        assert_eq!(policy.room(other), RoomSearchIndexing::Allowed);
+        assert_eq!(policy.diagnostics().excluded_rooms, 1);
+
+        block_on(policy.set_block_all(true));
+        assert_eq!(policy.room(excluded), RoomSearchIndexing::Held);
+        assert_eq!(policy.room(other), RoomSearchIndexing::Held);
+        assert_eq!(policy.diagnostics().excluded_rooms, 0);
+
+        block_on(policy.set_disabled_rooms([excluded.to_owned()]));
+        assert_eq!(policy.room(excluded), RoomSearchIndexing::Excluded);
+        assert_eq!(policy.room(other), RoomSearchIndexing::Allowed);
+    }
+
+    /// Both transitions between an exclusion and the hold, observed while they
+    /// happen: once the hold is visible the room is held, and as long as the
+    /// room is not yet released from the hold it is not excluded.
+    #[test]
+    fn a_policy_transition_never_shows_an_exclusion_under_a_hold() {
+        const ROUNDS: usize = 5_000;
+        let policy = SearchIndexingPolicy::default();
+        let room = room_id!("!transition:example.invalid");
+        let round = Barrier::new(2);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // Readers that keep the writer waiting for the lock widen the time
+            // between two separate updates.
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        let _ = policy.room(room);
+                    }
+                });
+            }
+            let writer = scope.spawn(|| {
+                for _ in 0..ROUNDS {
+                    block_on(policy.set_disabled_rooms([room.to_owned()]));
+                    round.wait();
+                    block_on(policy.set_block_all(true));
+                    round.wait();
+                    block_on(policy.set_disabled_rooms([room.to_owned()]));
+                    round.wait();
+                }
+            });
+            let mut torn = 0;
+            for _ in 0..ROUNDS {
+                round.wait();
+                while !policy.is_block_all() {}
+                torn += usize::from(policy.room(room) != RoomSearchIndexing::Held);
+                round.wait();
+                while policy.room(room) != RoomSearchIndexing::Excluded {}
+                torn += usize::from(policy.is_block_all());
+                round.wait();
+            }
+            writer.join().unwrap();
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(torn, 0, "an exclusion was visible while the hold was active");
+        });
     }
 }

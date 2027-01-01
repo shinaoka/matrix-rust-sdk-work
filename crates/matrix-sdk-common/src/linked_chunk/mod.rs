@@ -1124,6 +1124,15 @@ impl<const CAP: usize, Item, Gap> LinkedChunk<CAP, Item, Gap> {
         Some(AsVector::new(updates, token, chunk_iterator))
     }
 
+    /// Get an [`UpdateReader`], which starts after the updates emitted so far.
+    ///
+    /// It returns `None` if the linked chunk has no update history.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub fn update_reader(&mut self) -> Option<UpdateReader<Item, Gap>> {
+        self.updates.as_mut().map(UpdateReader::new)
+    }
+
     /// Get an [`OrderTracker`] for the linked chunk, which can be used to
     /// compare the relative position of two events in this linked chunk.
     ///
