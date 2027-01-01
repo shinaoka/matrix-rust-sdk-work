@@ -114,7 +114,10 @@ pub use self::{
         subscriber::Subscriber,
         thread::{ThreadEventCache, ThreadEventCacheUpdate, pagination::ThreadPagination},
     },
-    history_activity::{HistoryActivity, HistoryPaginationCounts, RoomHistoryActivity},
+    history_activity::{
+        HistoryActivity, HistoryPaginationCounts, ReceiptOnlyThreadCounts, RoomHistoryActivity,
+        ThreadReceiptActivity,
+    },
     search_backfill::SearchBackfillStrategy,
 };
 use self::{

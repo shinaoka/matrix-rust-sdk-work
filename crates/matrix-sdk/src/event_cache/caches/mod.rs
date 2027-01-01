@@ -37,7 +37,8 @@ use self::{
     subscriber::AutoShrinkMessage, thread::ThreadEventCacheUpdate,
 };
 use super::{
-    EventCacheError, EventsOrigin, Result, back_pagination_queue::BackPaginationQueue, states,
+    EventCacheError, EventsOrigin, ReceiptOnlyThreadCounts, Result,
+    back_pagination_queue::BackPaginationQueue, states,
 };
 use crate::{client::WeakClient, room::WeakRoom};
 
@@ -414,10 +415,25 @@ impl Caches {
 
             for (thread_id, (timeline, read_receipts)) in timeline_and_read_receipts_for_threads {
                 let thread = self.thread(thread_id).await?;
+                let receipt_only = timeline.events.is_empty()
+                    && read_receipts.is_some()
+                    && timeline.prev_batch.is_some();
+                if receipt_only {
+                    thread.count_receipt_only_update(ReceiptOnlyThreadCounts {
+                        updates: 1,
+                        ..Default::default()
+                    });
+                }
                 if timeline.events.is_empty() {
                     // The aggregator copies the room's prev_batch even for a receipt or a
                     // newly resolved receipt target. Neither extends the thread history.
                     thread.refresh_read_receipts(read_receipts).await?;
+                    if receipt_only {
+                        thread.count_receipt_only_update(ReceiptOnlyThreadCounts {
+                            refreshed: 1,
+                            ..Default::default()
+                        });
+                    }
                     continue;
                 }
                 thread.handle_joined_room_update(timeline, read_receipts).await?;

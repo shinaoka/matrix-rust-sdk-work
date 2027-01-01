@@ -27,12 +27,16 @@ use matrix_sdk_base::{
     event_cache::{Event, Gap},
     linked_chunk::{ChunkContent, ChunkIdentifier, RawChunk},
 };
-use ruma::{OwnedRoomId, RoomId};
+use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId};
 
 use crate::room::WeakRoom;
 
 /// Rooms with a row. The least recently active one makes place for a new one.
 const MAX_ROOMS: usize = 64;
+
+/// Threads with a row in the row of their room: the first ones with a receipt.
+/// The counts of the room include the others.
+const MAX_RECEIPT_THREADS: usize = 32;
 
 /// What paginations did, added up.
 ///
@@ -192,6 +196,39 @@ impl HistoryPaginationCounts {
     }
 }
 
+/// What became of the sync updates that selected a thread for a receipt of the
+/// current user only, without an event for it, while the room's timeline came
+/// with a `prev_batch` token. That token says nothing about the thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReceiptOnlyThreadCounts {
+    /// Such updates, one per selected thread and sync.
+    pub updates: u64,
+    /// Of those, updates that only refreshed the receipts of the thread.
+    pub refreshed: u64,
+    /// Of those, updates that stored a gap in the thread. Counted where the gap
+    /// is stored, whichever way the update took.
+    pub gaps_created: u64,
+}
+
+impl AddAssign for ReceiptOnlyThreadCounts {
+    fn add_assign(&mut self, other: Self) {
+        let Self { updates, refreshed, gaps_created } = other;
+        self.updates += updates;
+        self.refreshed += refreshed;
+        self.gaps_created += gaps_created;
+    }
+}
+
+/// The [`ReceiptOnlyThreadCounts`] of one thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadReceiptActivity {
+    /// The position of the thread in the order in which the threads of its room
+    /// got a row, from 0. It says nothing about which thread it is.
+    pub ordinal: u64,
+    /// The counts.
+    pub counts: ReceiptOnlyThreadCounts,
+}
+
 /// What happened to the history of one room since the client started.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoomHistoryActivity {
@@ -204,7 +241,13 @@ pub struct RoomHistoryActivity {
     pub room: HistoryPaginationCounts,
     /// Paginations of the threads of this room.
     pub threads: HistoryPaginationCounts,
-    /// Gaps added by sync.
+    /// Receipt-only updates of all the threads of this room.
+    pub thread_receipts: ReceiptOnlyThreadCounts,
+    /// The same for each of the first threads that had one.
+    pub receipt_threads: Vec<ThreadReceiptActivity>,
+    /// Receipt-only updates of the threads without a row of their own.
+    pub receipt_updates_without_row: u64,
+    /// Gaps added by sync to the room timeline.
     pub sync_gaps: u64,
     /// Of those, gaps that came without an event to keep.
     pub sync_gaps_without_events: u64,
@@ -235,6 +278,8 @@ struct Entry {
     last_walk_start: Option<ChunkIdentifier>,
     /// The chunk that follows a gap closed without an event in its place.
     closed_before: Option<ChunkIdentifier>,
+    /// The threads of `activity.receipt_threads`, in the same order.
+    receipt_thread_ids: Vec<OwnedEventId>,
 }
 
 #[derive(Default)]
@@ -262,12 +307,16 @@ impl HistoryActivityLedger {
                         room_id: room_id.to_owned(),
                         room: Default::default(),
                         threads: Default::default(),
+                        thread_receipts: Default::default(),
+                        receipt_threads: Vec::new(),
+                        receipt_updates_without_row: 0,
                         sync_gaps: 0,
                         sync_gaps_without_events: 0,
                         sync_adjacent_gaps: 0,
                     },
                     last_walk_start: None,
                     closed_before: None,
+                    receipt_thread_ids: Vec::new(),
                 }
             }
         };
@@ -341,5 +390,34 @@ pub(super) fn record_sync_gap(room: &WeakRoom, has_events: bool, follows_a_gap: 
         entry.activity.sync_gaps += 1;
         entry.activity.sync_gaps_without_events += u64::from(!has_events);
         entry.activity.sync_adjacent_gaps += u64::from(follows_a_gap);
+    });
+}
+
+/// Add `counts` to the row of `thread_id` and to the one of its room.
+pub(super) fn record_receipt_only_update(
+    room: &WeakRoom,
+    thread_id: &EventId,
+    counts: ReceiptOnlyThreadCounts,
+) {
+    record(room, |entry| {
+        let activity = &mut entry.activity;
+        activity.thread_receipts += counts;
+        let known = entry.receipt_thread_ids.iter().position(|known| known == thread_id);
+        let row = match known {
+            Some(index) => &mut activity.receipt_threads[index],
+            None if entry.receipt_thread_ids.len() < MAX_RECEIPT_THREADS => {
+                let ordinal = entry.receipt_thread_ids.len() as u64;
+                entry.receipt_thread_ids.push(thread_id.to_owned());
+                activity
+                    .receipt_threads
+                    .push(ThreadReceiptActivity { ordinal, counts: Default::default() });
+                activity.receipt_threads.last_mut().expect("a row was just added")
+            }
+            None => {
+                activity.receipt_updates_without_row += counts.updates;
+                return;
+            }
+        };
+        row.counts += counts;
     });
 }

@@ -46,6 +46,7 @@ use super::{
         super::{
             Result,
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
+            history_activity::{self, ReceiptOnlyThreadCounts},
             persistence::{
                 find_event, find_event_with_relations, load_last_chunk_and_metadata,
                 send_updates_to_store,
@@ -376,6 +377,7 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
         read_receipts: &MaybeReceiptEventContent,
     ) -> Result<(bool, Vec<VectorDiff<Event>>)> {
         let prev_batch_token = &timeline.prev_batch;
+        let receipt_only = timeline.events.is_empty() && read_receipts.is_some();
 
         let DeduplicationOutcome {
             all_events: events,
@@ -429,6 +431,14 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
 
         // Update the store.
         self.state.propagate_changes(&self.store).await?;
+
+        if receipt_only && has_new_gap {
+            history_activity::record_receipt_only_update(
+                &self.state.weak_room,
+                &self.state.thread_id,
+                ReceiptOnlyThreadCounts { gaps_created: 1, ..Default::default() },
+            );
+        }
 
         // Post-process newly inserted events.
         self.post_process_upserted_events(events.iter(), read_receipts.as_ref()).await?;
