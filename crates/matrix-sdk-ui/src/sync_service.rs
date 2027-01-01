@@ -632,6 +632,19 @@ impl SyncService {
         self.state.subscribe()
     }
 
+    /// How often each underlying sliding sync moved to a different `pos`.
+    ///
+    /// Process-local counts that never decrease for the lifetime of this
+    /// service. They tell a sync that makes progress between two failures from
+    /// one that is answered but stays at the same position.
+    #[doc(hidden)]
+    pub async fn position_advances(&self) -> PositionAdvances {
+        PositionAdvances {
+            room_list: self.room_list_service.position_advances(),
+            encryption: self.inner.lock().await.encryption_sync_service.position_advances(),
+        }
+    }
+
     /// Start (or restart) the underlying sliding syncs.
     ///
     /// This can be called multiple times safely:
@@ -710,6 +723,16 @@ impl SyncService {
     pub fn try_get_encryption_sync_permit(&self) -> Option<OwnedMutexGuard<EncryptionSyncPermit>> {
         self.encryption_sync_permit.clone().try_lock_owned().ok()
     }
+}
+
+/// See [`SyncService::position_advances`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PositionAdvances {
+    /// Advances of the room list sync.
+    pub room_list: u64,
+    /// Advances of the encryption sync.
+    pub encryption: u64,
 }
 
 #[derive(Debug)]
