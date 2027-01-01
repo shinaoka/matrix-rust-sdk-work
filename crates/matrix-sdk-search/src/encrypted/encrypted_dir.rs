@@ -379,81 +379,6 @@ impl EncryptedMmapDirectory {
         EncryptedMmapDirectory::new(store_key, path.as_ref(), accounting)
     }
 
-    /// Open a encrypted mmap directory.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - The path where the directory should reside in.
-    /// * `passphrase` - The passphrase that was used to encrypt our directory.
-    ///
-    /// Returns an error if the path does not exist, if it is not a directory or
-    ///   if there was an error when trying to decrypt the directory key e.g.
-    /// the   given passphrase was incorrect.
-    // This isn't currently used anywhere, but it will make sense if the
-    // EncryptedMmapDirectory gets upstreamed.
-    #[allow(dead_code)]
-    pub fn open<P: AsRef<Path>>(path: P, passphrase: &str) -> Result<Self, OpenDirectoryError> {
-        if passphrase.is_empty() {
-            return Err(IoError::other("empty passphrase").into_tv_err(path.as_ref()));
-        }
-
-        let key_path = path.as_ref().join(KEYFILE);
-        let key_file = File::open(key_path).map_err(|err| err.into_tv_err(path.as_ref()))?;
-
-        // Expand the store key into a encryption and MAC key.
-        let (_, store_key) = EncryptedMmapDirectory::load_store_key(key_file, passphrase)
-            .map_err(|err| err.into_tv_err(path.as_ref()))?;
-        EncryptedMmapDirectory::new(store_key, path.as_ref(), None)
-    }
-
-    /// Change the passphrase that is used to encrypt the store key.
-    /// This will decrypt and re-encrypt the store key using the new passphrase.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - The path where the directory resides in.
-    /// * `old_passphrase` - The currently used passphrase.
-    /// * `new_passphrase` - The passphrase that should be used from now on.
-    /// * `new_key_derivation_count` - The key derivation count that should be
-    ///   used for the re-encrypted store key.
-    #[allow(dead_code)] // already implemented and will almost certainly be used.
-    pub fn change_passphrase<P: AsRef<Path>>(
-        path: P,
-        old_passphrase: &str,
-        new_passphrase: &str,
-        new_key_derivation_count: u32,
-    ) -> Result<(), OpenDirectoryError> {
-        if old_passphrase.is_empty() || new_passphrase.is_empty() {
-            return Err(IoError::other("empty passphrase").into_tv_err(path.as_ref()));
-        }
-        if new_key_derivation_count == 0 {
-            return Err(IoError::other("invalid key derivation count").into_tv_err(path.as_ref()));
-        }
-
-        let key_path = path.as_ref().join(KEYFILE);
-        let key_file = File::open(&key_path).map_err(|err| err.into_tv_err(path.as_ref()))?;
-
-        // Load our store key using the old passphrase.
-        let (_, store_key) = EncryptedMmapDirectory::load_store_key(key_file, old_passphrase)
-            .map_err(|err| err.into_tv_err(path.as_ref()))?;
-        // Derive new encryption keys using the new passphrase.
-        let (key, hmac_key, salt) =
-            EncryptedMmapDirectory::derive_key(new_passphrase, new_key_derivation_count)
-                .map_err(|err| err.into_tv_err(path.as_ref()))?;
-        // Re-encrypt our store key using the newly derived keys.
-        EncryptedMmapDirectory::encrypt_store_key(
-            &key,
-            &salt,
-            new_key_derivation_count,
-            &hmac_key,
-            &store_key,
-            &key_path,
-        )
-        .map_err(|err| err.into_tv_err(path.as_ref()))?;
-
-        Ok(())
-    }
-
     /// Expand the given store key into an encryption key and HMAC key.
     fn expand_store_key(store_key: &[u8]) -> std::io::Result<KeyDerivationResult> {
         let mut hkdf_result = Zeroizing::new([0u8; KEY_SIZE * 2]);
@@ -894,38 +819,18 @@ mod tests {
         let dir = EncryptedMmapDirectory::open_or_create(tmpdir.path(), "wordpass", PBKDF_COUNT)
             .expect("Can't create a new store");
         drop(dir);
-        let dir = EncryptedMmapDirectory::open(tmpdir.path(), "wordpass")
+        let dir = EncryptedMmapDirectory::open_or_create(tmpdir.path(), "wordpass", PBKDF_COUNT)
             .expect("Can't open the existing store");
         drop(dir);
-        let dir = EncryptedMmapDirectory::open(tmpdir.path(), "password");
+        let dir = EncryptedMmapDirectory::open_or_create(tmpdir.path(), "password", PBKDF_COUNT);
         assert!(dir.is_err(), "Opened an existing store with the wrong passphrase");
     }
 
     #[test]
     fn create_store_with_empty_passphrase() {
         let tmpdir = tempdir().unwrap();
-        let dir = EncryptedMmapDirectory::open(tmpdir.path(), "");
-        assert!(dir.is_err(), "Opened an existing store with the wrong passphrase");
-    }
-
-    #[test]
-    fn change_passphrase() {
-        let tmpdir = tempdir().unwrap();
-        let dir = EncryptedMmapDirectory::open_or_create(tmpdir.path(), "wordpass", PBKDF_COUNT)
-            .expect("Can't create a new store");
-
-        drop(dir);
-        EncryptedMmapDirectory::change_passphrase(
-            tmpdir.path(),
-            "wordpass",
-            "password",
-            PBKDF_COUNT,
-        )
-        .expect("Can't change passphrase");
-        let dir = EncryptedMmapDirectory::open(tmpdir.path(), "wordpass");
-        assert!(dir.is_err(), "Opened an existing store with the old passphrase");
-        let _ = EncryptedMmapDirectory::open(tmpdir.path(), "password")
-            .expect("Can't open the store with the new passphrase");
+        let dir = EncryptedMmapDirectory::open_or_create(tmpdir.path(), "", PBKDF_COUNT);
+        assert!(dir.is_err(), "Created a store with an empty passphrase");
     }
 
     #[test]
