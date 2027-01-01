@@ -127,6 +127,10 @@ impl Fixture {
         self.server.mock_room_messages().match_from(from).ok(response).mount().await;
     }
 
+    async fn requests(&self) -> usize {
+        self.server.server().received_requests().await.unwrap().len()
+    }
+
     async fn room(&self) -> RoomEventCache {
         self.client.event_cache().unwrap().room(test_room_id()).await.unwrap().0
     }
@@ -310,9 +314,12 @@ async fn test_a_failed_request_and_a_reset_write_nothing() {
         .await;
     let stored_gap = fixture.gap(None).await;
     let pagination = fixture.room().await.pagination();
+    let requests = fixture.requests().await;
     let (outcome, ()) =
         futures_util::future::join(pagination.resolve_stored_gap(&stored_gap, 200), async {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            while fixture.requests().await == requests {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
             fixture.client.event_cache().unwrap().clear_all_rooms().await.unwrap();
             fixture.sync(None, 500..510).await;
         })
@@ -342,8 +349,15 @@ async fn test_a_cancelled_request_does_not_hold_up_the_next_pagination() {
     let before = fixture.stored().await;
     let stored_gap = fixture.gap(None).await;
     let pagination = fixture.room().await.pagination();
-    let limit = std::time::Duration::from_millis(300);
-    tokio::time::timeout(limit, pagination.resolve_stored_gap(&stored_gap, 200)).await.unwrap_err();
+    let requests = fixture.requests().await;
+    tokio::select! {
+        _ = pagination.resolve_stored_gap(&stored_gap, 200) => panic!("the server is slow"),
+        _ = async {
+            while fixture.requests().await == requests {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        } => {}
+    }
     assert_eq!(fixture.stored().await, before);
     drop(slow);
 
