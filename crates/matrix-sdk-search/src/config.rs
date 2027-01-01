@@ -12,24 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use serde::{Deserialize, Deserializer, Serialize, de};
 use thiserror::Error;
 
 /// Configuration for a Matrix search index.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchIndexConfig {
     /// The tokenizer to use for message body text.
-    #[serde(default)]
-    pub tokenizer: SearchTokenizer,
+    tokenizer: SearchTokenizer,
 }
 
 impl SearchIndexConfig {
-    /// Create a search index configuration with Tantivy's default text
-    /// tokenizer.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Create a search index configuration with an ngram tokenizer.
     pub fn ngram(min_gram: usize, max_gram: usize) -> Result<Self, NgramConfigError> {
         Ok(Self { tokenizer: SearchTokenizer::ngram(min_gram, max_gram)? })
@@ -65,8 +57,8 @@ impl SearchIndexConfig {
 }
 
 /// Tokenizer configuration for Matrix search indexes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SearchTokenizer {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum SearchTokenizer {
     /// Use Tantivy's default text tokenizer.
     #[default]
     Default,
@@ -76,7 +68,7 @@ pub enum SearchTokenizer {
 
 impl SearchTokenizer {
     /// Create an ngram tokenizer configuration.
-    pub fn ngram(min_gram: usize, max_gram: usize) -> Result<Self, NgramConfigError> {
+    pub(crate) fn ngram(min_gram: usize, max_gram: usize) -> Result<Self, NgramConfigError> {
         Ok(Self::Ngram(NgramConfig::new(min_gram, max_gram)?))
     }
 
@@ -100,15 +92,15 @@ impl SearchTokenizer {
 }
 
 /// Configuration for a Tantivy ngram tokenizer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct NgramConfig {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NgramConfig {
     min_gram: usize,
     max_gram: usize,
 }
 
 impl NgramConfig {
     /// Create a validated ngram tokenizer configuration.
-    pub fn new(min_gram: usize, max_gram: usize) -> Result<Self, NgramConfigError> {
+    pub(crate) fn new(min_gram: usize, max_gram: usize) -> Result<Self, NgramConfigError> {
         if min_gram == 0 {
             return Err(NgramConfigError::MinGramZero);
         }
@@ -121,29 +113,13 @@ impl NgramConfig {
     }
 
     /// The shortest ngram token length to emit.
-    pub fn min_gram(&self) -> usize {
+    pub(crate) fn min_gram(&self) -> usize {
         self.min_gram
     }
 
     /// The longest ngram token length to emit.
-    pub fn max_gram(&self) -> usize {
+    pub(crate) fn max_gram(&self) -> usize {
         self.max_gram
-    }
-}
-
-impl<'de> Deserialize<'de> for NgramConfig {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct RawNgramConfig {
-            min_gram: usize,
-            max_gram: usize,
-        }
-
-        let raw = RawNgramConfig::deserialize(deserializer)?;
-        Self::new(raw.min_gram, raw.max_gram).map_err(de::Error::custom)
     }
 }
 
@@ -193,34 +169,6 @@ mod tests {
         assert_eq!(
             SearchTokenizer::ngram(5, 4),
             Err(NgramConfigError::MinGramGreaterThanMaxGram { min_gram: 5, max_gram: 4 })
-        );
-    }
-
-    #[test]
-    fn ngram_config_deserialization_rejects_zero_min_gram() {
-        let err =
-            serde_json::from_str::<SearchTokenizer>(r#"{"Ngram":{"min_gram":0,"max_gram":4}}"#)
-                .expect_err("invalid ngram config should not deserialize");
-
-        assert!(err.to_string().contains("min_gram must be greater than 0"));
-    }
-
-    #[test]
-    fn ngram_config_deserialization_rejects_min_gram_greater_than_max_gram() {
-        let err =
-            serde_json::from_str::<SearchTokenizer>(r#"{"Ngram":{"min_gram":5,"max_gram":4}}"#)
-                .expect_err("invalid ngram config should not deserialize");
-
-        assert!(err.to_string().contains("min_gram must not be greater than max_gram"));
-    }
-
-    #[test]
-    fn ngram_config_serializes_as_tokenizer_variant() {
-        let config = SearchIndexConfig::ngram(2, 4).expect("ngram bounds should be valid");
-
-        assert_eq!(
-            serde_json::to_string(&config).expect("config should serialize"),
-            r#"{"tokenizer":{"Ngram":{"min_gram":2,"max_gram":4}}}"#
         );
     }
 }

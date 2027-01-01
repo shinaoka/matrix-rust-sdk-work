@@ -75,21 +75,15 @@ pub(crate) const REINDEX_MARKER: &str = "reindexed-v1";
 pub enum SearchIndexStoreKind {
     /// Store unencrypted in file system folder
     UnencryptedDirectory(PathBuf),
-    // Matrix desktop fork patch surface: callers need to supply a custom
-    // SearchIndexConfig so desktop search can use alternate tokenizers.
-    /// Store unencrypted in a file system folder with a custom index config,
-    /// such as an ngram tokenizer for substring search.
-    UnencryptedDirectoryWithConfig(PathBuf, SearchIndexConfig),
     /// Store encrypted in file system folder
     EncryptedDirectory(PathBuf, Password),
+    // Matrix desktop fork patch surface: callers need to supply a custom
+    // SearchIndexConfig so desktop search can use alternate tokenizers.
     /// Store encrypted in a file system folder with a custom index config,
     /// such as an ngram tokenizer for substring search.
     EncryptedDirectoryWithConfig(PathBuf, Password, SearchIndexConfig),
     /// Store in memory
     InMemory,
-    /// Store in memory with a custom index config for alternate tokenization
-    /// or other search settings.
-    InMemoryWithConfig(SearchIndexConfig),
 }
 
 impl SearchIndexStoreKind {
@@ -162,10 +156,9 @@ impl SearchIndex {
     pub(crate) fn directory(&self) -> Option<&Path> {
         match &self.search_index_store_kind {
             SearchIndexStoreKind::UnencryptedDirectory(path)
-            | SearchIndexStoreKind::UnencryptedDirectoryWithConfig(path, _)
             | SearchIndexStoreKind::EncryptedDirectory(path, _)
             | SearchIndexStoreKind::EncryptedDirectoryWithConfig(path, _, _) => Some(path),
-            SearchIndexStoreKind::InMemory | SearchIndexStoreKind::InMemoryWithConfig(_) => None,
+            SearchIndexStoreKind::InMemory => None,
         }
     }
 
@@ -323,21 +316,14 @@ fn create_index(
         SearchIndexStoreKind::UnencryptedDirectory(path) => {
             RoomIndexBuilder::new_on_disk(path.to_path_buf(), room_id).unencrypted().build()?
         }
-        // Matrix desktop fork patch surface: config-bearing store kinds must
-        // pass the injected config into RoomIndexBuilder before selecting
-        // storage/encryption.
-        SearchIndexStoreKind::UnencryptedDirectoryWithConfig(path, config) => {
-            RoomIndexBuilder::new_on_disk(path.to_path_buf(), room_id)
-                .config(config.clone())
-                .unencrypted()
-                .build()?
-        }
         SearchIndexStoreKind::EncryptedDirectory(path, password) => {
             RoomIndexBuilder::new_on_disk(path.to_path_buf(), room_id)
                 .encrypted(password)
                 .with_decrypted_accounting(accounting.clone())
                 .build()?
         }
+        // Matrix desktop fork patch surface: the injected config must reach
+        // RoomIndexBuilder before selecting storage/encryption.
         SearchIndexStoreKind::EncryptedDirectoryWithConfig(path, password, config) => {
             RoomIndexBuilder::new_on_disk(path.to_path_buf(), room_id)
                 .config(config.clone())
@@ -346,9 +332,6 @@ fn create_index(
                 .build()?
         }
         SearchIndexStoreKind::InMemory => RoomIndexBuilder::new_in_memory(room_id).build(),
-        SearchIndexStoreKind::InMemoryWithConfig(config) => {
-            RoomIndexBuilder::new_in_memory(room_id).config(config.clone()).build()
-        }
     };
     Ok(index)
 }
@@ -385,14 +368,11 @@ impl SearchIndexGuard<'_> {
         self.index_map.contains_key(room_id)
             || match self.search_index_store_kind {
                 SearchIndexStoreKind::UnencryptedDirectory(path)
-                | SearchIndexStoreKind::UnencryptedDirectoryWithConfig(path, _)
                 | SearchIndexStoreKind::EncryptedDirectory(path, _)
                 | SearchIndexStoreKind::EncryptedDirectoryWithConfig(path, _, _) => {
                     path.join(room_id.as_str()).exists()
                 }
-                SearchIndexStoreKind::InMemory | SearchIndexStoreKind::InMemoryWithConfig(_) => {
-                    false
-                }
+                SearchIndexStoreKind::InMemory => false,
             }
     }
 
@@ -1305,11 +1285,16 @@ mod tests {
         let room_id = room_id!("!room_id:localhost");
         let event_id = event_id!("$event_id:localhost");
         let user_id = user_id!("@user_id:localhost");
+        let dir = tempfile::tempdir().unwrap();
         let index = SearchIndex::new(
             Arc::new(Mutex::new(HashMap::new())),
-            SearchIndexStoreKind::InMemoryWithConfig(
-                SearchIndexConfig::ngram(2, 4).expect("ngram bounds should be valid"),
-            ),
+            SearchIndexStoreKind::encrypted_directory_ngram(
+                dir.path().to_owned(),
+                "a password".to_owned(),
+                2,
+                4,
+            )
+            .expect("ngram bounds should be valid"),
         );
         let event = EventFactory::new()
             .room(room_id)
