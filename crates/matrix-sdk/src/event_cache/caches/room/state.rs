@@ -1379,6 +1379,12 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             // render it (yet).
             //
             // We must do this _after_ persisting these events to storage.
+            //
+            // The unloaded chunks may hold unread events the counts cover:
+            // keep the counts partial so the next sync carries them over
+            // instead of recomputing from the smaller resident window (Koushi
+            // #1714).
+            self.state.unread_counts_partial = true;
             self.shrink_to_last_reloaded_chunk().await?;
         }
 
