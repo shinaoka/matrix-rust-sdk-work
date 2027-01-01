@@ -20,6 +20,7 @@ mod live_tail;
 mod local_window;
 pub mod pagination;
 mod state;
+pub mod stored_gap;
 mod updates;
 
 use std::{
@@ -1193,6 +1194,9 @@ mod tests {
         assert_eq!(related_event_id, related_id);
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod stored_gap_tests;
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod history_residency_tests;

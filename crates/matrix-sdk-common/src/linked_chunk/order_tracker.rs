@@ -20,7 +20,7 @@ use super::{
     Position,
     updates::{ReaderToken, Update, UpdatesInner},
 };
-use crate::linked_chunk::{ChunkMetadata, UpdateToVectorDiff};
+use crate::linked_chunk::{ChunkIdentifier, ChunkMetadata, UpdateToVectorDiff};
 
 /// A tracker for the order of items in a linked chunk.
 ///
@@ -161,6 +161,24 @@ where
         }
 
         None
+    }
+}
+
+impl<Item, Gap> OrderTracker<Item, Gap> {
+    /// Whether the chunk `a` is older than the chunk `b`, loaded or not.
+    ///
+    /// `false` if this isn't known, in particular if there are updates this
+    /// tracker hasn't seen, see [`Self::ordering`].
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub fn is_chunk_before(&self, a: ChunkIdentifier, b: ChunkIdentifier) -> bool {
+        if !self.updates.read().unwrap().is_reader_up_to_date(self.token) {
+            return false;
+        }
+        let mut chunks = self.mapper.chunks.iter().map(|(identifier, _)| *identifier);
+        a != b
+            && chunks.by_ref().find(|chunk| *chunk == a || *chunk == b) == Some(a)
+            && chunks.any(|chunk| chunk == b)
     }
 }
 

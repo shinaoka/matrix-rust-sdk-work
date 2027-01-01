@@ -45,6 +45,7 @@ use super::{
         super::{
             EventCacheError, EventsOrigin, Result, RoomEventCacheGenericUpdate,
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
+            history_activity::{self, HistoryPaginationCounts, HistoryScope},
         },
         TimelineVectorDiffs,
         pagination::{
@@ -53,7 +54,10 @@ use super::{
     },
     RoomEventCacheInner, RoomEventCacheUpdate,
 };
-use crate::{event_cache::caches::pagination::SharedPaginationStatus, room::MessagesOptions};
+use crate::{
+    event_cache::caches::pagination::SharedPaginationStatus,
+    room::{MessagesOptions, WeakRoom},
+};
 
 /// Whether the persisted room timeline is known to be continuous.
 // Matrix desktop fork patch surface: opaque persisted-gap inspection for
@@ -688,6 +692,10 @@ impl RoomPagination {
     ) -> Result<RoomTimelineGapRepairResult> {
         let _operation_guard = self.0.cache.pagination_operation_lock.write().await;
         let mut last_projection_batch = None;
+        let record = |counts| {
+            history_activity::record_counts(&self.0.cache.weak_room, HistoryScope::Room, counts);
+        };
+        record(HistoryPaginationCounts { attempts: 1, ..Default::default() });
 
         // Revalidate against fresh links and boundary events at every step.
         // Only the reveal loop below needs complete chunks, under its budget.
@@ -777,6 +785,12 @@ impl RoomPagination {
                     ));
                 };
 
+                history_activity::record_room_chunk(
+                    &self.0.cache.weak_room,
+                    &previous,
+                    first,
+                    state.room_linked_chunk().chunks().nth(1).is_none(),
+                );
                 state.room_linked_chunk_mut().insert_new_chunk_as_first(previous)?;
                 let _ = state.room_linked_chunk_mut().store_updates().take();
                 let cache_diffs = state.room_linked_chunk_mut().updates_as_vector_diffs();
@@ -817,6 +831,7 @@ impl RoomPagination {
             .cache
             .paginate_backwards_with_network(budget.event_limit, &Some(prev_token.clone()))
             .await;
+        record(HistoryPaginationCounts::of_response(Some(&prev_token), &request_result));
 
         let mut state = self.0.cache.state.write().await?;
         let persisted = state
@@ -831,6 +846,7 @@ impl RoomPagination {
             &order_persisted_chunks(persisted)?,
         );
         if !current.gaps.iter().any(|gap| gap == descriptor) {
+            record(HistoryPaginationCounts { gap_invalidated: 1, ..Default::default() });
             return Ok(RoomTimelineGapRepairResult::new(
                 RoomTimelineGapRepairOutcome::Stale,
                 last_projection_batch,
@@ -841,6 +857,7 @@ impl RoomPagination {
                 && matches!(chunk.content(), ChunkContent::Gap(gap) if gap.token == prev_token)
         });
         if !target_still_matches {
+            record(HistoryPaginationCounts { gap_invalidated: 1, ..Default::default() });
             return Ok(RoomTimelineGapRepairResult::new(
                 RoomTimelineGapRepairOutcome::Stale,
                 last_projection_batch,
@@ -872,6 +889,12 @@ impl RoomPagination {
             .await?
         };
 
+        let duplicates = in_memory_duplicated_event_ids.len() + in_store_duplicated_event_ids.len();
+        let mut counts = HistoryPaginationCounts {
+            duplicate_events: duplicates as u64,
+            new_events: (events.len() - duplicates) as u64,
+            ..Default::default()
+        };
         let mut new_token = new_token;
         if !all_duplicates {
             state.remove_events(in_memory_duplicated_event_ids, in_store_duplicated_event_ids);
@@ -882,6 +905,7 @@ impl RoomPagination {
 
         let events_count = events.len();
         let topo_ordered_events = events.iter().rev().cloned().collect::<Vec<_>>();
+        counts.count_gap(Some(&prev_token), new_token.as_deref(), events_count);
         let new_gap = new_token.map(|token| Gap { token });
         let _reached_start = state.room_linked_chunk_mut().push_backwards_pagination_events(
             Some(descriptor.handle.chunk_identifier),
@@ -892,6 +916,7 @@ impl RoomPagination {
         // post-processing, so the persisted inspection below proves the repair
         // survives cache reconstruction.
         state.propagate_changes().await?;
+        record(counts);
         state.post_process_upserted_events(topo_ordered_events.iter(), None).await?;
         let timeline_event_diffs = state.room_linked_chunk_mut().updates_as_vector_diffs();
         let persisted_after = state
@@ -959,6 +984,10 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
         &self.shared_pagination_status
     }
 
+    fn history_scope(&self) -> (&WeakRoom, HistoryScope) {
+        (&self.weak_room, HistoryScope::Room)
+    }
+
     fn pagination_operation_lock(&self) -> Option<Arc<tokio::sync::RwLock<()>>> {
         Some(self.pagination_operation_lock.clone())
     }
@@ -976,6 +1005,7 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
         }
 
         let prev_first_chunk = state.room_linked_chunk().first_chunk();
+        let prev_first_chunk_id = prev_first_chunk.identifier();
 
         // The first chunk is not a gap, we can load its previous chunk.
         let linked_chunk_id = LinkedChunkId::Room(&state.state.room_id);
@@ -1019,6 +1049,12 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
             }
         };
 
+        history_activity::record_room_chunk(
+            &self.weak_room,
+            &new_first_chunk,
+            prev_first_chunk_id,
+            state.room_linked_chunk().chunks().nth(1).is_none(),
+        );
         let chunk_content = new_first_chunk.content.clone();
 
         // We've reached the start on disk, if and only if, there was no chunk
@@ -1145,13 +1181,18 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
 
         // Check that the previous token still exists; otherwise it's a sign
         // that the room's timeline has been cleared.
-        let prev_gap_id = if let Some(token) = prev_token {
+        let prev_gap_id = if let Some(token) = &prev_token {
             // Find the corresponding gap in the in-memory linked chunk.
             let gap_chunk_id = state.room_linked_chunk().chunk_identifier(|chunk| {
-                    matches!(chunk.content(), ChunkContent::Gap(Gap { token: prev_token }) if *prev_token == token)
+                    matches!(chunk.content(), ChunkContent::Gap(Gap { token: prev_token }) if prev_token == token)
                 });
 
             if gap_chunk_id.is_none() {
+                history_activity::record_counts(
+                    &self.weak_room,
+                    HistoryScope::Room,
+                    HistoryPaginationCounts { gap_invalidated: 1, ..Default::default() },
+                );
                 // We got a previous-batch token from the linked chunk _before_
                 // running the request, but it is missing _after_ completing the
                 // request.
@@ -1179,6 +1220,13 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
             events,
         )
         .await?;
+
+        let duplicates = in_memory_duplicated_event_ids.len() + in_store_duplicated_event_ids.len();
+        let mut counts = HistoryPaginationCounts {
+            duplicate_events: duplicates as u64,
+            new_events: (events.len() - duplicates) as u64,
+            ..Default::default()
+        };
 
         // If not all the events have been back-paginated, we need to remove the
         // previous ones, otherwise we can end up with misordered events.
@@ -1218,6 +1266,14 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
 
         // Update the store.
         state.propagate_changes().await?;
+
+        counts.count_gap(prev_token.as_deref(), new_token.as_deref(), events.len());
+        history_activity::record_counts(&self.weak_room, HistoryScope::Room, counts);
+        history_activity::record_room_gap_closed_before(
+            &self.weak_room,
+            (new_token.is_none() && events.is_empty())
+                .then(|| state.room_linked_chunk().first_chunk().identifier()),
+        );
 
         // Run the post-processing: new events have been inserted, no receipt
         // event, but a new event might be acknowledged by a pending receipt, in

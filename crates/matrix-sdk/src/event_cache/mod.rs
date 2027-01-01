@@ -67,6 +67,7 @@ pub(crate) mod back_pagination_queue;
 mod caches;
 mod deduplicator;
 pub mod focused_diagnostics;
+mod history_activity;
 mod persistence;
 #[cfg(feature = "e2e-encryption")]
 mod redecryptor;
@@ -108,10 +109,12 @@ pub use self::{
                 RoomTimelineGapProjectionId, RoomTimelineGapRepairBudget,
                 RoomTimelineGapRepairOutcome, RoomTimelineGapRepairResult,
             },
+            stored_gap::{RoomStoredGap, RoomStoredGapOutcome, RoomStoredGapTransition},
         },
         subscriber::Subscriber,
         thread::{ThreadEventCache, ThreadEventCacheUpdate, pagination::ThreadPagination},
     },
+    history_activity::{HistoryActivity, HistoryPaginationCounts, RoomHistoryActivity},
     search_backfill::SearchBackfillStrategy,
 };
 use self::{
@@ -708,6 +711,7 @@ impl EventCache {
             enable_automatic_back_pagination,
             back_pagination_queue: OnceLock::new(),
             thread_subscriber_sender,
+            history_activity: Default::default(),
         });
 
         let drop_handles = Arc::new(EventCacheDropHandles::new(
@@ -884,6 +888,15 @@ impl EventCache {
         retained: bool,
     ) -> Result<bool> {
         self.inner.state.set_room_history_retained(room_id, retained).await
+    }
+
+    /// What paginating did to the history of the recently active rooms (Koushi
+    /// #2900). Counts only, taken from work that happens anyway; the rows are
+    /// bounded and live as long as this process.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub fn history_activity(&self) -> HistoryActivity {
+        self.inner.history_activity.snapshot()
     }
 
     /// Pin `room_id`'s resident history for embedder work that must keep it
@@ -1091,6 +1104,9 @@ struct EventCacheInner {
     /// Lock around the state of the Event Cache, containing all the cache
     /// states.
     state: StateLock,
+
+    /// See [`EventCache::history_activity`].
+    history_activity: history_activity::HistoryActivityLedger,
 
     /// Lazily-filled cache of live [`RoomEventCache`], once per room.
     //

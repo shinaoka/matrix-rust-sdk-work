@@ -18,7 +18,7 @@ pub use matrix_sdk_base::event_cache::{Event, Gap};
 use matrix_sdk_base::{
     event_cache::store::{DEFAULT_CHUNK_CAPACITY, EventCacheStoreLockGuard},
     linked_chunk::{
-        ChunkContent, ChunkIdentifierGenerator, ChunkMetadata, OrderTracker, RawChunk,
+        ChunkContent, ChunkIdentifierGenerator, ChunkMetadata, OrderTracker, RawChunk, Update,
         lazy_loader::{self, LazyLoaderError},
     },
 };
@@ -268,6 +268,56 @@ impl EventLinkedChunk {
         self.chunks.items()
     }
 
+    /// Whether the chunk `a` is older than the chunk `b`, loaded or not.
+    /// `false` if this isn't known.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub(in super::super) fn is_chunk_before(&self, a: ChunkIdentifier, b: ChunkIdentifier) -> bool {
+        self.order_tracker.is_chunk_before(a, b)
+    }
+
+    /// The updates that put `events` (oldest first), preceded by `new_gap`, in
+    /// the place of `gap`, a chunk that isn't loaded and whose next chunk isn't
+    /// either.
+    ///
+    /// They are for the store only. They are the ones
+    /// [`Self::push_backwards_pagination_events`] would produce if the chunks
+    /// were loaded, and the order of the events takes them into account.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub(in super::super) fn replace_unloaded_gap(
+        &mut self,
+        gap: &RawChunk<Event, Gap>,
+        new_gap: Option<Gap>,
+        events: &[Event],
+    ) -> Vec<Update<Event, Gap>> {
+        let mut updates = Vec::new();
+        let mut previous = gap.identifier;
+        let mut first_new = None;
+
+        for events in events.chunks(DEFAULT_CHUNK_CAPACITY) {
+            let new = self.chunks.reserve_chunk_identifier();
+            updates.push(Update::NewItemsChunk { previous: Some(previous), new, next: gap.next });
+            updates.push(Update::PushItems { at: Position::new(new, 0), items: events.to_vec() });
+            first_new.get_or_insert(new);
+            previous = new;
+        }
+        updates.push(Update::RemoveChunk(gap.identifier));
+        if let Some(new_gap) = new_gap {
+            updates.push(Update::NewGapChunk {
+                previous: gap.previous,
+                new: self.chunks.reserve_chunk_identifier(),
+                next: first_new.or(gap.next),
+                gap: new_gap,
+            });
+        }
+
+        // What happened to the loaded chunks comes first.
+        self.order_tracker.flush_updates(false);
+        self.order_tracker.map_updates(&updates);
+        updates
+    }
+
     /// Return the order of an event in the room linked chunk.
     ///
     /// Can return `None` if the event can't be found in the linked chunk.
@@ -446,9 +496,16 @@ impl EventLinkedChunk {
         let has_new_gap = new_gap.is_some();
         if let Some(new_gap) = new_gap {
             if let Some(new_pos) = insert_new_gap_pos {
-                self.chunks
-                    .insert_gap_at(new_gap, new_pos)
-                    .expect("events_chunk_pos represents a valid chunk position");
+                if self
+                    .chunks()
+                    .any(|chunk| chunk.identifier() == new_pos.chunk_identifier() && chunk.is_gap())
+                {
+                    // The gap that was removed is followed by another one.
+                    self.chunks.insert_gap_before(new_gap, new_pos.chunk_identifier())
+                } else {
+                    self.chunks.insert_gap_at(new_gap, new_pos)
+                }
+                .expect("events_chunk_pos represents a valid chunk position");
             } else {
                 self.chunks.push_gap_back(new_gap);
             }

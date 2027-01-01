@@ -27,6 +27,7 @@ use super::{
         super::{
             EventCacheError, EventsOrigin, Result, TimelineVectorDiffs,
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
+            history_activity::{self, HistoryPaginationCounts, HistoryScope},
         },
         pagination::{
             BackPaginationOutcome, LoadMoreEventsBackwardsOutcome, PaginatedCache, Pagination,
@@ -37,7 +38,7 @@ use super::{
     ThreadEventCacheInner,
     updates::ThreadEventCacheUpdate,
 };
-use crate::room::{IncludeRelations, RelationsOptions};
+use crate::room::{IncludeRelations, RelationsOptions, WeakRoom};
 
 /// Intermediate type because the `ThreadEventCache` state doesn't provide all
 /// the feature for the moment.
@@ -96,6 +97,10 @@ impl ThreadPagination {
 impl PaginatedCache for ThreadEventCacheWrapper {
     fn status(&self) -> &SharedObservable<SharedPaginationStatus> {
         &self.dummy_pagination_status
+    }
+
+    fn history_scope(&self) -> (&WeakRoom, HistoryScope) {
+        (&self.cache.weak_room, HistoryScope::Thread)
     }
 
     async fn load_more_events_backwards(&self) -> Result<LoadMoreEventsBackwardsOutcome> {
@@ -163,6 +168,7 @@ impl PaginatedCache for ThreadEventCacheWrapper {
             }
         };
 
+        history_activity::record_thread_chunk(&self.cache.weak_room, &new_first_chunk);
         let chunk_content = new_first_chunk.content.clone();
 
         // We've reached the start on disk, if and only if, there was no chunk
@@ -318,13 +324,18 @@ impl PaginatedCache for ThreadEventCacheWrapper {
 
         // Check that the previous token still exists; otherwise it's a sign
         // that the thread's timeline has been cleared.
-        let prev_gap_id = if let Some(token) = prev_token {
+        let prev_gap_id = if let Some(token) = &prev_token {
             // Find the corresponding gap in the in-memory linked chunk.
             let gap_chunk_id = state.thread_linked_chunk().chunk_identifier(|chunk| {
-                    matches!(chunk.content(), ChunkContent::Gap(Gap { token: prev_token }) if *prev_token == token)
+                    matches!(chunk.content(), ChunkContent::Gap(Gap { token: prev_token }) if prev_token == token)
                 });
 
             if gap_chunk_id.is_none() {
+                history_activity::record_counts(
+                    &self.cache.weak_room,
+                    HistoryScope::Thread,
+                    HistoryPaginationCounts { gap_invalidated: 1, ..Default::default() },
+                );
                 // We got a previous-batch token from the linked chunk _before_
                 // running the request, but it is missing _after_ completing the
                 // request.
@@ -352,6 +363,13 @@ impl PaginatedCache for ThreadEventCacheWrapper {
             events,
         )
         .await?;
+
+        let duplicates = in_memory_duplicated_event_ids.len() + in_store_duplicated_event_ids.len();
+        let mut counts = HistoryPaginationCounts {
+            duplicate_events: duplicates as u64,
+            new_events: (events.len() - duplicates) as u64,
+            ..Default::default()
+        };
 
         // If not all the events have been back-paginated, we need to remove the
         // previous ones, otherwise we can end up with misordered events.
@@ -382,6 +400,7 @@ impl PaginatedCache for ThreadEventCacheWrapper {
         // are in the inverted order; reorder them.
         let topo_ordered_events = events.iter().rev().cloned().collect::<Vec<_>>();
 
+        counts.count_gap(prev_token.as_deref(), new_token.as_deref(), events.len());
         let new_gap = new_token.map(|prev_token| Gap { token: prev_token });
         let reached_start = state.thread_linked_chunk_mut().push_backwards_pagination_events(
             prev_gap_id,
@@ -391,6 +410,7 @@ impl PaginatedCache for ThreadEventCacheWrapper {
 
         // Update the store.
         state.state.propagate_changes(&state.store).await?;
+        history_activity::record_counts(&self.cache.weak_room, HistoryScope::Thread, counts);
 
         // Run the post-processing: new events have been inserted, no receipt
         // event, but a new event might be acknowledged by a pending receipt, in

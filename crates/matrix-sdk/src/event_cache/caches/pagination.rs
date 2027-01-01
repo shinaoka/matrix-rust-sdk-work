@@ -27,7 +27,11 @@ use matrix_sdk_base::{
 use matrix_sdk_common::executor::spawn;
 use tracing::{debug, instrument, trace, warn};
 
-use super::super::Result;
+use super::super::{
+    Result,
+    history_activity::{self, HistoryPaginationCounts, HistoryScope},
+};
+use crate::room::WeakRoom;
 
 /// Type to run paginations.
 #[derive(Clone, Debug)]
@@ -214,6 +218,8 @@ where
         &self,
         batch_size: u16,
     ) -> Result<Option<BackPaginationOutcome>> {
+        self.record(HistoryPaginationCounts { attempts: 1, ..Default::default() });
+
         // A linked chunk might not be entirely loaded (if it's been
         // lazy-loaded). Try to load from disk/storage first, then from network
         // if disk/storage indicated there's no previous events chunk to load.
@@ -286,9 +292,9 @@ where
         batch_size: u16,
         prev_token: Option<String>,
     ) -> Result<Option<BackPaginationOutcome>> {
-        let Some((events, new_token)) =
-            self.cache.paginate_backwards_with_network(batch_size, &prev_token).await?
-        else {
+        let response = self.cache.paginate_backwards_with_network(batch_size, &prev_token).await;
+        self.record(HistoryPaginationCounts::of_response(prev_token.as_deref(), &response));
+        let Some((events, new_token)) = response? else {
             // Return an empty default response.
             return Ok(Some(BackPaginationOutcome {
                 reached_start: false,
@@ -297,6 +303,11 @@ where
         };
 
         self.cache.conclude_backwards_pagination_from_network(events, prev_token, new_token).await
+    }
+
+    fn record(&self, counts: HistoryPaginationCounts) {
+        let (room, scope) = self.cache.history_scope();
+        history_activity::record_counts(room, scope, counts);
     }
 }
 
@@ -348,6 +359,9 @@ pub(in super::super) enum SharedPaginationStatus {
 
 pub(in super::super) trait PaginatedCache {
     fn status(&self) -> &SharedObservable<SharedPaginationStatus>;
+
+    /// Where the work of this cache is counted.
+    fn history_scope(&self) -> (&WeakRoom, HistoryScope);
 
     /// Optional room-wide operation lock. The shared pagination task acquires
     /// and owns this guard so cancelling an initiating caller cannot release

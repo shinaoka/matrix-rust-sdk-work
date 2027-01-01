@@ -31,7 +31,7 @@ use matrix_sdk_base::{
     event_cache::{Event, Gap, store::EventCacheStoreLockGuard},
     linked_chunk::{
         ChunkContent, ChunkIdentifierGenerator, LinkedChunkId, OwnedLinkedChunkId, Position,
-        Update, lazy_loader,
+        RawChunk, Update, lazy_loader,
     },
     serde_helpers::extract_redaction_target,
     sync::Timeline,
@@ -57,6 +57,7 @@ use super::{
             EventCacheError, EventsOrigin,
             back_pagination_queue::BackPaginationQueue,
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
+            history_activity,
             persistence::{
                 find_event, find_event_relations, find_event_with_relations,
                 is_undecodable_event_error, load_last_chunk_and_metadata, send_updates_to_store,
@@ -1216,6 +1217,26 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         self.send_updates_to_store(updates, live).await
     }
 
+    /// Put `events` (oldest first), preceded by `new_gap`, in the place of
+    /// `gap` in the store, together with the changes that are already queued.
+    ///
+    /// Neither `gap` nor the chunk after it may be loaded.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub(super) async fn replace_stored_gap(
+        &mut self,
+        gap: &RawChunk<Event, Gap>,
+        new_gap: Option<Gap>,
+        events: &[Event],
+    ) -> Result<(), EventCacheError> {
+        let mut updates = std::mem::take(&mut self.state.pending_store_only_updates);
+        updates.extend(self.state.room_linked_chunk.store_updates().take());
+        // The store holds an event once, so the removals of the duplicates,
+        // loaded or not, precede.
+        updates.extend(self.state.room_linked_chunk.replace_unloaded_gap(gap, new_gap, events));
+        self.send_updates_to_store(updates, false).await
+    }
+
     /// Apply some updates that are effective only on the store itself.
     ///
     /// This method should be used only for updates that happen _outside_ the
@@ -1341,6 +1362,19 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         }
 
         let has_new_gap = prev_batch_token.is_some();
+        if has_new_gap {
+            let follows_a_gap = self
+                .state
+                .room_linked_chunk
+                .rchunks()
+                .find(|chunk| chunk.is_gap() || chunk.num_items() > 0)
+                .is_some_and(|chunk| chunk.is_gap());
+            history_activity::record_sync_gap(
+                &self.state.weak_room,
+                !events.is_empty(),
+                follows_a_gap,
+            );
+        }
 
         // If we've never waited for an initial previous-batch token, and we've
         // now inserted a gap, no need to wait for a previous-batch token later.
