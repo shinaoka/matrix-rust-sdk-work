@@ -258,10 +258,13 @@ impl ThreadEventCache {
         &self.inner.update_sender
     }
 
-    /// Resolve existing receipts against the latest room history without
+    /// Resolve receipts against the latest room history without
     /// adding a timeline update to the thread.
-    pub(super) async fn refresh_read_receipts(&self) -> Result<()> {
-        self.inner.state.write().await?.update_read_receipts(None).await
+    pub(super) async fn refresh_read_receipts(
+        &self,
+        receipts: MaybeReceiptEventContent,
+    ) -> Result<()> {
+        self.inner.state.write().await?.update_read_receipts(receipts.as_ref()).await
     }
 
     /// Handle an update from a joined room.
