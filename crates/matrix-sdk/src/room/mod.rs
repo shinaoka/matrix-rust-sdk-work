@@ -2168,7 +2168,10 @@ impl Room {
         let request = invite_user::v3::Request::new(self.room_id().to_owned(), recipient);
         self.client.send(request).await?;
 
-        // Force a reload so a send before the next sync includes the invitee.
+        // Force a future room members reload before sending any event to
+        // prevent UTDs that can happen when some event is sent after a room
+        // member has been invited but before the /sync request could fetch the
+        // membership change event.
         self.mark_members_missing_with_reason(RoomMembersMissingReason::MembershipChange);
 
         Ok(())
@@ -2185,7 +2188,10 @@ impl Room {
         let request = invite_user::v3::Request::new(self.room_id().to_owned(), recipient);
         self.client.send(request).await?;
 
-        // Force a reload so a send before the next sync includes the invitee.
+        // Force a future room members reload before sending any event to
+        // prevent UTDs that can happen when some event is sent after a room
+        // member has been invited but before the /sync request could fetch the
+        // membership change event.
         self.mark_members_missing_with_reason(RoomMembersMissingReason::MembershipChange);
 
         Ok(())

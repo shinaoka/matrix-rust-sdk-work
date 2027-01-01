@@ -1971,8 +1971,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         self.read()
             .await?
             .with_transaction(move |txn| -> Result<_> {
-                // Find the chunk before the chunk identified by
-                // `before_chunk_identifier`.
+                // Find the chunk before the chunk identified by `before_chunk_identifier`.
                 let Some((chunk_identifier, previous_chunk, next_chunk, chunk_type)) = txn
                     .prepare(PREVIOUS_CHUNK_SQL)?
                     .query_one(
