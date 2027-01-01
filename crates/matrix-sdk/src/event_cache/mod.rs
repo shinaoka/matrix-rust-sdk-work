@@ -1271,7 +1271,8 @@ impl EventCacheInner {
             Err(EventCacheError::RoomNotFound { .. })
                 if self.client.get().is_some_and(|client| client.get_room(room_id).is_none()) =>
             {
-                warn!(%room_id, "Ignoring a sync update for an unknown room");
+                // No identifier here: this ends up in diagnostics.
+                warn!("Ignoring a sync update for an unknown room");
                 Ok(None)
             }
             Err(err) => Err(err),
