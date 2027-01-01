@@ -588,13 +588,13 @@ impl SearchIndexingPolicy {
     }
 
     /// Whether the conservative startup hold is active.
-    pub fn is_block_all(&self) -> bool {
+    pub(crate) fn is_block_all(&self) -> bool {
         self.state.read().unwrap_or_else(|e| e.into_inner()).block_all
     }
 
     /// Remember that live or deferred work was skipped while the startup hold
     /// was active, so the embedder can schedule a catch-up after release.
-    pub fn mark_blocked_work(&self) {
+    pub(crate) fn mark_blocked_work(&self) {
         self.blocked_work.store(true, Ordering::Release);
     }
 
@@ -628,7 +628,7 @@ impl SearchIndexingPolicy {
     }
 
     /// Count a live batch whose new content was skipped by this policy.
-    pub fn record_skipped_live_batch(&self, events: u64) {
+    pub(crate) fn record_skipped_live_batch(&self, events: u64) {
         self.skipped_live_batches.fetch_add(1, Ordering::Relaxed);
         self.skipped_live_events.fetch_add(events, Ordering::Relaxed);
     }
@@ -906,12 +906,12 @@ impl EventCache {
         self.inner.state.change_room_history_pin(room_id, false).await
     }
 
-    /// Unload every eligible unretained room now (Koushi #2614); for
-    /// embedder work that settled without a subscriber drop or a sync
-    /// update, such as an index crawl that paginated. Returns the number of
-    /// rooms unloaded.
+    /// Unload every eligible unretained room now (Koushi #2614), for tests
+    /// that need a cold cache. Returns the number of rooms unloaded.
     ///
     /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
     pub async fn unload_unretained_room_histories(&self) -> Result<u64> {
         self.inner.state.unload_unretained_history(None).await
     }
