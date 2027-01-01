@@ -1214,10 +1214,11 @@ impl EventCacheInner {
         for (room_id, left_room_update) in updates.left {
             trace!(?room_id, "Handling a `LeftRoomUpdate`");
 
-            self.all_caches_for_room(&room_id)
-                .await?
-                .handle_left_room_update(left_room_update)
-                .await?;
+            let Some(caches) = self.all_caches_for_synced_room(&room_id).await? else {
+                continue;
+            };
+            caches.handle_left_room_update(left_room_update).await?;
+            drop(caches);
             // #2614: sync work for an unretained room is transient. A failed
             // unload must not drop the rest of the sync response.
             if let Err(err) = self.state.unload_unretained_history(Some(&room_id)).await {
@@ -1229,10 +1230,11 @@ impl EventCacheInner {
         for (room_id, joined_room_update) in updates.joined {
             trace!(?room_id, "Handling a `JoinedRoomUpdate`");
 
-            self.all_caches_for_room(&room_id)
-                .await?
-                .handle_joined_room_update(joined_room_update)
-                .await?;
+            let Some(caches) = self.all_caches_for_synced_room(&room_id).await? else {
+                continue;
+            };
+            caches.handle_joined_room_update(joined_room_update).await?;
+            drop(caches);
             // #2614: sync work for an unretained room is transient, also when
             // the room never had a subscriber whose drop would shrink it. A
             // failed unload must not drop the rest of the sync response.
@@ -1247,6 +1249,33 @@ impl EventCacheInner {
         // events, which is not handled by the Event Cache for the moment.
 
         Ok(())
+    }
+
+    /// Same as [`Self::all_caches_for_room`], for a room named by a sync
+    /// response: returns `None` if the client doesn't know the room.
+    ///
+    /// The receipts and typing extensions of sliding sync are independent of
+    /// the rooms of the response, so a server can name a room there that the
+    /// client has never been told about. Failing for it would fail the whole
+    /// response: the other rooms' updates would be skipped, the sync position
+    /// would not move, and the server would send the same response again.
+    ///
+    /// Any other error, including a missing cache for a room the client does
+    /// know, is still returned.
+    async fn all_caches_for_synced_room(
+        &self,
+        room_id: &RoomId,
+    ) -> Result<Option<OwnedRwLockReadGuard<CachesByRoom, Caches>>> {
+        match self.all_caches_for_room(room_id).await {
+            Ok(caches) => Ok(Some(caches)),
+            Err(EventCacheError::RoomNotFound { .. })
+                if self.client.get().is_some_and(|client| client.get_room(room_id).is_none()) =>
+            {
+                warn!(%room_id, "Ignoring a sync update for an unknown room");
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Return all the event caches associated to a specific room.
@@ -1341,7 +1370,7 @@ mod tests {
         event_cache::store::{EventCacheStore, MemoryStore},
         linked_chunk::{ChunkIdentifier, LinkedChunkId, Position, Update},
         store::StoreConfig,
-        sync::{JoinedRoomUpdate, RoomUpdates, Timeline},
+        sync::{JoinedRoomUpdate, LeftRoomUpdate, RoomUpdates, Timeline},
     };
     use matrix_sdk_test::{
         JoinedRoomBuilder, SyncResponseBuilder, async_test, event_factory::EventFactory,
@@ -1486,6 +1515,50 @@ mod tests {
         // Retrieving the event with id3 from the room which doesn't contain it
         // will fail…
         assert!(room_event_cache.find_event(eid3).await.unwrap().is_none());
+    }
+
+    /// Koushi #2894: an update for a room the client doesn't know must not
+    /// prevent the other rooms from receiving theirs.
+    #[async_test]
+    async fn test_room_updates_skip_unknown_rooms_only() {
+        let client = logged_in_client(None).await;
+        // Sorted before the known rooms, so it is handled first.
+        let unknown = room_id!("!a-unknown:saucisse.bzh");
+        let joined = room_id!("!b-joined:saucisse.bzh");
+        let left = room_id!("!c-left:saucisse.bzh");
+
+        client.base_client().get_or_create_room(joined, RoomState::Joined);
+        client.base_client().get_or_create_room(left, RoomState::Left);
+
+        let event_cache = client.event_cache().unwrap();
+        let f = EventFactory::new().sender(user_id!("@ben:saucisse.bzh"));
+        let timeline = |room_id, event_id| Timeline {
+            events: vec![f.text_msg("hey").room(room_id).event_id(event_id).into()],
+            ..Default::default()
+        };
+
+        let mut updates = RoomUpdates::default();
+        updates.joined.insert(unknown.to_owned(), JoinedRoomUpdate::default());
+        updates.joined.insert(
+            joined.to_owned(),
+            JoinedRoomUpdate { timeline: timeline(joined, event_id!("$1")), ..Default::default() },
+        );
+        updates.left.insert(unknown.to_owned(), LeftRoomUpdate::default());
+        updates.left.insert(
+            left.to_owned(),
+            LeftRoomUpdate { timeline: timeline(left, event_id!("$2")), ..Default::default() },
+        );
+
+        event_cache.inner.handle_room_updates(updates).await.unwrap();
+
+        for (room_id, event_id) in [(joined, event_id!("$1")), (left, event_id!("$2"))] {
+            let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+            assert!(room_event_cache.find_event(event_id).await.unwrap().is_some());
+        }
+
+        // Skipping the update doesn't create anything for the unknown room.
+        assert!(client.get_room(unknown).is_none());
+        assert_matches!(event_cache.room(unknown).await, Err(EventCacheError::RoomNotFound { .. }));
     }
 
     #[async_test]
