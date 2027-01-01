@@ -221,7 +221,11 @@ async fn test_a_target_enters_and_leaves_memory() {
     sync(&client, vec![poll_end(event_id!("$end:example.invalid"), poll)], Some("gap")).await;
     assert_eq!(cache.events().await.unwrap().len(), 1, "the first chunk isn't resident");
     recount(&cache).await;
-    let resident_events = unread(&client);
+    assert_eq!(
+        unread(&client),
+        1,
+        "`message(0)` is carried over, both poll events are in the thread"
+    );
 
     // The gap is resolved, and the stored chunk is loaded, which isn't an
     // update of the store. The poll is resident.
@@ -236,15 +240,15 @@ async fn test_a_target_enters_and_leaves_memory() {
         cache.pagination().run_backwards_once(20).await.unwrap();
     }
     recount(&cache).await;
-    assert_eq!(unread(&client), resident_events + 1, "only `message(0)` is new for the room");
+    assert_eq!(unread(&client), 1, "`message(0)` is resident, and not counted twice");
 
     // And it isn't anymore.
     unload_and_reload(&client, &cache).await;
-    assert_eq!(unread(&client), resident_events + 1, "the counts are carried over");
+    assert_eq!(unread(&client), 1, "the counts are carried over");
     sync(&client, vec![poll_end(event_id!("$end2:example.invalid"), poll)], None).await;
-    assert_eq!(unread(&client), resident_events + 1, "the end of the poll is in the thread");
+    assert_eq!(unread(&client), 1, "the end of the poll is in the thread");
     sync(&client, vec![message(1)], None).await;
-    assert_eq!(unread(&client), resident_events + 2);
+    assert_eq!(unread(&client), 2);
 
     assert_eq!(index_work(&cache).await.rebuilds, 0);
 }
