@@ -1063,9 +1063,8 @@ fn resolve_edits(aggregations: &[Aggregation], event: &mut Cow<'_, EventTimeline
             match &a.own_id {
                 TimelineEventItemId::TransactionId(_) => {
                     // A local echo is always the most recent edit: use this
-                    // one. It has no raw JSON to validate,
-                    // but we are sure we won't
-                    // send ourselves an invalid edit.
+                    // one. It has no raw JSON to validate, but we are sure we
+                    // won't send ourselves an invalid edit.
                     best_edit = Some((pending_edit.clone(), true));
                     break;
                 }

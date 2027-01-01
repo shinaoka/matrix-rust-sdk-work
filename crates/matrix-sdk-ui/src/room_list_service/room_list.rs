@@ -22,7 +22,7 @@ use async_stream::stream;
 use eyeball::{SharedObservable, Subscriber};
 use eyeball_im::{Vector, VectorDiff};
 use eyeball_im_util::vector::VectorObserverExt;
-use futures_util::{Stream, StreamExt as _};
+use futures_util::{Stream, StreamExt as _, stream};
 use matrix_sdk::{
     Client, Room, RoomRecencyStamp, RoomState, SlidingSync, SlidingSyncList,
     SlidingSyncListLoadingState, task_monitor::BackgroundTaskHandle,
@@ -281,11 +281,13 @@ impl RoomList {
                         // their latest event's timestamp, or their
                         // `recency_stamp`).
                         Box::new(new_sorter_recency()),
+                        // Finally, sort by name.
                         Box::new(new_sorter_name()),
                     ]))
                     .dynamic_head_with_initial_value(page_size, limit_stream.clone());
 
-                yield futures_util::stream::once(ready(vec![VectorDiff::Reset { values }]))
+                // Clearing the stream before chaining with the real stream.
+                yield stream::once(ready(vec![VectorDiff::Reset { values }]))
                     .chain(stream);
             }
         }
