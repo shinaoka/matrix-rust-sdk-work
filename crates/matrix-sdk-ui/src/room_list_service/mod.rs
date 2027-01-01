@@ -1005,12 +1005,6 @@ impl RoomListService {
     pub fn sliding_sync(&self) -> &SlidingSync {
         &self.sliding_sync
     }
-
-    /// The underlying Sliding Sync, exposed for session-lifecycle testing.
-    #[doc(hidden)]
-    pub fn sliding_sync_for_testing(&self) -> &SlidingSync {
-        &self.sliding_sync
-    }
 }
 
 fn room_subscription_settings(own_user_id: Option<&UserId>) -> http::request::RoomSubscription {
@@ -1073,6 +1067,8 @@ pub enum SyncIndicator {
     Hide,
 }
 
+#[cfg(test)]
+mod session_expiry_tests;
 #[cfg(test)]
 mod tests {
     use std::{future::ready, pin::pin, time::Duration};
