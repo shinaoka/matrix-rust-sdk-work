@@ -14,7 +14,6 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    ops::Not,
     sync::{Arc, Mutex},
 };
 
@@ -414,24 +413,16 @@ impl Caches {
             };
 
             for (thread_id, (timeline, read_receipts)) in timeline_and_read_receipts_for_threads {
-                // Update the thread summary if and only if there are new
-                // events.
-                let has_new_timeline_events = timeline.events.is_empty().not();
-
                 let thread = self.thread(thread_id).await?;
-                if has_new_timeline_events.not() && read_receipts.is_none() {
-                    // The aggregator selected this thread because a pending
-                    // receipt target just appeared in the room timeline.
-                    thread.refresh_read_receipts().await?;
+                if timeline.events.is_empty() {
+                    // The aggregator copies the room's prev_batch even for a receipt or a
+                    // newly resolved receipt target. Neither extends the thread history.
+                    thread.refresh_read_receipts(read_receipts).await?;
                     continue;
                 }
                 thread.handle_joined_room_update(timeline, read_receipts).await?;
-
-                if has_new_timeline_events {
-                    let new_thread_summary = thread.update_thread_summary().await?;
-
-                    room.update_thread_summary(thread.thread_id(), new_thread_summary)?;
-                }
+                let summary = thread.update_thread_summary().await?;
+                room.update_thread_summary(thread.thread_id(), summary)?;
             }
 
             // Broadcast the thread read receipts unconditionally, after the
@@ -553,7 +544,7 @@ impl Caches {
         let threads = self.threads.read().await.values().cloned().collect::<Vec<_>>();
         for thread in threads {
             if !thread.read_receipts().await?.pending.is_empty() {
-                thread.refresh_read_receipts().await?;
+                thread.refresh_read_receipts(MaybeReceiptEventContent::none()).await?;
             }
         }
         Ok(())

@@ -219,3 +219,113 @@ async fn test_thread_root_is_not_counted_twice() {
     assert_eq!(thread.num_unread_messages().await.unwrap(), 1);
     assert_eq!(client.get_room(room_id).unwrap().read_receipts().num_unread, 1);
 }
+
+#[async_test]
+async fn test_receipt_only_updates_preserve_thread_gaps() {
+    use std::sync::Arc;
+
+    use matrix_sdk::{
+        ThreadingSupport,
+        linked_chunk::{ChunkContent, LinkedChunkId},
+        store::StoreConfig,
+    };
+    use matrix_sdk_base::event_cache::store::{EventCacheStore as _, MemoryStore};
+    use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+
+    let server = MatrixMockServer::new().await;
+    let store = Arc::new(MemoryStore::new());
+    let config = StoreConfig::new(CrossProcessLockConfig::multi_process("thread-receipt"))
+        .event_cache_store(store.clone());
+    let client = server
+        .client_builder()
+        .on_builder(|builder| {
+            builder
+                .with_threading_support(ThreadingSupport::Enabled { with_subscriptions: false })
+                .store_config(config)
+        })
+        .build()
+        .await;
+    let room = room_id!("!receipt:example.org");
+    let root = event_id!("$root");
+    let reply = event_id!("$reply");
+    let own = client.user_id().unwrap();
+    let f = EventFactory::new().room(room).sender(User::Alice);
+    server.sync_joined_room(&client, room).await;
+    let (thread, _handles) = client.event_cache().unwrap().thread(room, root).await.unwrap();
+    let (_, mut updates) = thread.subscribe().await.unwrap();
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room)
+                .set_timeline_limited()
+                .set_timeline_prev_batch("original")
+                .add_timeline_event(f.text_msg("reply").event_id(reply).in_thread(root, root)),
+        )
+        .await;
+    assert_let_timeout!(Ok(_) = updates.recv());
+    assert_eq!(thread.num_unread_messages().await.unwrap(), 1);
+
+    let empty_root = event_id!("$inactive");
+    let (_inactive, _guard) = client.event_cache().unwrap().thread(room, empty_root).await.unwrap();
+    for (token, limited) in [("next", false), ("next", false), ("later", true)] {
+        let mut update = JoinedRoomBuilder::new(room).set_timeline_prev_batch(token).add_receipt(
+            f.read_receipts()
+                .add(reply, own, ReceiptType::Read, ReceiptThread::Unthreaded)
+                .into_event(),
+        );
+        if limited {
+            update = update.set_timeline_limited();
+        }
+        server.sync_room(&client, update).await;
+        assert_eq!(thread.num_unread_messages().await.unwrap(), 0);
+        let chunks = store.load_all_chunks(LinkedChunkId::Thread(room, root)).await.unwrap();
+        let gaps: Vec<_> = chunks
+            .iter()
+            .filter_map(|chunk| match &chunk.content {
+                ChunkContent::Gap(gap) => Some(gap.token.as_str()),
+                ChunkContent::Items(_) => None,
+            })
+            .collect();
+        assert_eq!(gaps, ["original"]);
+        let inactive =
+            store.load_all_chunks(LinkedChunkId::Thread(room, empty_root)).await.unwrap();
+        assert!(inactive.iter().all(|chunk| !matches!(chunk.content, ChunkContent::Gap(_))));
+    }
+}
+
+#[async_test]
+async fn test_fresh_session_with_only_unthreaded_receipt_on_last_reply() {
+    let server = MatrixMockServer::new().await;
+    let client = super::client_with_threading_support(&server).await;
+    let room = room_id!("!fresh:example.org");
+    let root = event_id!("$root");
+    let last = event_id!("$last");
+    let f = EventFactory::new().room(room).sender(User::Alice);
+    server.sync_joined_room(&client, room).await;
+    let (thread, _handles) = client.event_cache().unwrap().thread(room, root).await.unwrap();
+    let (_, mut updates) = thread.subscribe().await.unwrap();
+    let mut initial =
+        JoinedRoomBuilder::new(room).add_timeline_event(f.text_msg("root").event_id(root));
+    for id in [event_id!("$a"), event_id!("$b"), event_id!("$c"), event_id!("$d"), last] {
+        initial =
+            initial.add_timeline_event(f.text_msg("reply").event_id(id).in_thread(root, root));
+    }
+    // A new session can receive only the unthreaded receipt at a shared target.
+    server
+        .sync_room(
+            &client,
+            initial.add_receipt(
+                f.read_receipts()
+                    .add(
+                        last,
+                        client.user_id().unwrap(),
+                        ReceiptType::Read,
+                        ReceiptThread::Unthreaded,
+                    )
+                    .into_event(),
+            ),
+        )
+        .await;
+    assert_let_timeout!(Ok(_) = updates.recv());
+    assert_eq!(thread.num_unread_messages().await.unwrap(), 0);
+}
