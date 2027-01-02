@@ -18,6 +18,8 @@
 //! Threads-related data structures.
 
 pub mod pagination;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod receipt_activity_tests;
 mod state;
 mod updates;
 
@@ -49,6 +51,7 @@ use super::super::redecryptor::MaybeResolvedEvent;
 use super::{
     super::{
         Result,
+        history_activity::{self, ReceiptOnlyThreadCounts},
         states::{CacheStateLock, StateLock, selectors::ThreadStateSelector},
     },
     EventsOrigin, TimelineVectorDiffs,
@@ -265,6 +268,15 @@ impl ThreadEventCache {
         receipts: MaybeReceiptEventContent,
     ) -> Result<()> {
         self.inner.state.write().await?.update_read_receipts(receipts.as_ref()).await
+    }
+
+    /// Count what an update did that had a receipt but no event for this thread.
+    pub(super) fn count_receipt_only_update(&self, counts: ReceiptOnlyThreadCounts) {
+        history_activity::record_receipt_only_update(
+            &self.inner.weak_room,
+            &self.inner.thread_id,
+            counts,
+        );
     }
 
     /// Handle an update from a joined room.

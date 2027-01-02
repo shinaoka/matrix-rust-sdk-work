@@ -659,6 +659,54 @@ impl<const CAP: usize, Item, Gap> LinkedChunk<CAP, Item, Gap> {
         Ok(())
     }
 
+    /// Insert a gap right before the chunk with the given identifier, which
+    /// may be a gap itself.
+    ///
+    /// Because the `chunk_identifier` can be invalid, this method returns a
+    /// `Result`.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub fn insert_gap_before(
+        &mut self,
+        content: Gap,
+        chunk_identifier: ChunkIdentifier,
+    ) -> Result<(), Error>
+    where
+        Item: Clone,
+        Gap: Clone,
+    {
+        let chunk = self
+            .links
+            .chunk_mut(chunk_identifier)
+            .ok_or(Error::InvalidChunkIdentifier { identifier: chunk_identifier })?;
+        let chunk_was_first = chunk.is_first_chunk();
+        let chunk_was_last = chunk.is_last_chunk();
+
+        let new_chunk = chunk.insert_before(
+            Chunk::new_gap_leaked(self.chunk_identifier_generator.next(), content),
+            self.updates.as_mut(),
+        );
+
+        let new_chunk_ptr = new_chunk.as_ptr();
+        let chunk_ptr = chunk.as_ptr();
+
+        // `chunk` was the first: let's update `self.links.first`.
+        //
+        // If `chunk` was not the first but was the last, there is nothing to
+        // do, `self.links.last` is already up-to-date.
+        if chunk_was_first {
+            *self.links.first_chunk_mut_ptr() = new_chunk_ptr;
+
+            // `chunk` was the first __and__ the last: let's set
+            // `self.links.last`.
+            if chunk_was_last {
+                self.links.last = Some(chunk_ptr);
+            }
+        }
+
+        Ok(())
+    }
+
     /// Insert a gap at a specified position in the [`LinkedChunk`].
     ///
     /// Because the `position` can be invalid, this method returns a `Result`.
@@ -686,32 +734,7 @@ impl<const CAP: usize, Item, Gap> LinkedChunk<CAP, Item, Gap> {
                 // create an empty current items chunk. Let's handle this case
                 // in particular.
                 if item_index == 0 {
-                    let chunk_was_first = chunk.is_first_chunk();
-                    let chunk_was_last = chunk.is_last_chunk();
-
-                    let new_chunk = chunk.insert_before(
-                        Chunk::new_gap_leaked(self.chunk_identifier_generator.next(), content),
-                        self.updates.as_mut(),
-                    );
-
-                    let new_chunk_ptr = new_chunk.as_ptr();
-                    let chunk_ptr = chunk.as_ptr();
-
-                    // `chunk` was the first: let's update `self.links.first`.
-                    //
-                    // If `chunk` was not the first but was the last, there is
-                    // nothing to do, `self.links.last` is already up-to-date.
-                    if chunk_was_first {
-                        *self.links.first_chunk_mut_ptr() = new_chunk_ptr;
-
-                        // `chunk` was the first __and__ the last: let's set
-                        // `self.links.last`.
-                        if chunk_was_last {
-                            self.links.last = Some(chunk_ptr);
-                        }
-                    }
-
-                    return Ok(());
+                    return self.insert_gap_before(content, chunk_identifier);
                 }
 
                 let current_items_length = current_items.len();
@@ -917,6 +940,14 @@ impl<const CAP: usize, Item, Gap> LinkedChunk<CAP, Item, Gap> {
             // `Chunk::new_items_leaked` and `Chunk::new_gap_leaked`.
             unsafe { new_chunk_ptr.as_ref() },
         )
+    }
+
+    /// Reserve an identifier for a chunk that is created in the store only,
+    /// next to chunks that aren't loaded.
+    ///
+    /// Matrix desktop fork patch surface: not part of upstream matrix-sdk.
+    pub fn reserve_chunk_identifier(&self) -> ChunkIdentifier {
+        self.chunk_identifier_generator.next()
     }
 
     /// Search backwards for a chunk, and return its identifier.
@@ -2687,6 +2718,40 @@ mod tests {
             ]
         );
         assert_eq!(linked_chunk.num_items(), 7);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_insert_gap_before_any_chunk() -> Result<(), Error> {
+        let mut linked_chunk = LinkedChunk::<3, char, ()>::new_with_update_history();
+
+        linked_chunk.push_items_back(['a']);
+        linked_chunk.push_gap_back(());
+        let _ = linked_chunk.updates().unwrap().take();
+
+        // Before a gap that is the last chunk.
+        linked_chunk.insert_gap_before((), ChunkIdentifier(1))?;
+        assert_items_eq!(linked_chunk, ['a'] [-] [-]);
+        assert_eq!(
+            linked_chunk.updates().unwrap().take(),
+            &[NewGapChunk {
+                previous: Some(ChunkIdentifier(0)),
+                new: ChunkIdentifier(2),
+                next: Some(ChunkIdentifier(1)),
+                gap: (),
+            }]
+        );
+
+        // Before the first chunk.
+        linked_chunk.insert_gap_before((), ChunkIdentifier(0))?;
+        linked_chunk.push_items_back(['b']);
+        assert_items_eq!(linked_chunk, [-] ['a'] [-] [-] ['b']);
+
+        assert_matches!(
+            linked_chunk.insert_gap_before((), ChunkIdentifier(128)),
+            Err(Error::InvalidChunkIdentifier { identifier: ChunkIdentifier(128) })
+        );
 
         Ok(())
     }
