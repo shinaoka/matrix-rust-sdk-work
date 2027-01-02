@@ -126,8 +126,6 @@ pub use store::{
     CryptoStoreError, SecretImportError, SecretInfo,
     types::{CrossSigningKeyExport, TrackedUser},
 };
-#[cfg(feature = "testing")]
-pub use verification::reset_incoming_verification_request_protection_counters;
 pub use verification::{
     AcceptSettings, AcceptedProtocols, CancelInfo, Emoji, EmojiShortAuthString,
     IncomingVerificationRequestDelivery, IncomingVerificationRequestProtectionCounters, Sas,

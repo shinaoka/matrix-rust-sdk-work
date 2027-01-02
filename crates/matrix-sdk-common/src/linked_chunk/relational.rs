@@ -1148,8 +1148,7 @@ mod tests {
                         at: Position::new(CId::new(0), 0),
                         items: vec!['a', 'b', 'c'],
                     },
-                    // new chunk (to test new items are pushed in the correct
-                    // chunk)
+                    // new chunk (to test new items are pushed in the correct chunk)
                     Update::NewItemsChunk {
                         previous: Some(CId::new(0)),
                         new: CId::new(1),

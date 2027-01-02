@@ -27,8 +27,6 @@ use as_variant::as_variant;
 use event_enums::OutgoingContent;
 pub(crate) use machine::VerificationEventResult;
 pub use machine::{IncomingVerificationRequestDelivery, VerificationMachine};
-#[cfg(feature = "testing")]
-pub use protection_counters::reset_incoming_verification_request_protection_counters;
 pub use protection_counters::{
     IncomingVerificationRequestProtectionCounters,
     incoming_verification_request_protection_counters,

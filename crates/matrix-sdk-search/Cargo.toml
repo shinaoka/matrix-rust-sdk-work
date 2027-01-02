@@ -35,7 +35,6 @@ ruma = { workspace = true , features = [
     "rand",
     "unstable-msc1767"
 ] }
-serde = { workspace = true, features = ["derive"] }
 unicode-casefold = "0.2"
 unicode-normalization.workspace = true
 unicode-segmentation.workspace = true
@@ -43,7 +42,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 matrix-sdk-test.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

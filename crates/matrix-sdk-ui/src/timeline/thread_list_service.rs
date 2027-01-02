@@ -273,7 +273,7 @@ impl ThreadListService {
                     } else {
                         error!(
                             "ThreadListService: failed to subscribe to room event cache, \
-                             live updates will not work"
+                                 live updates will not work"
                         );
                     }
                 }

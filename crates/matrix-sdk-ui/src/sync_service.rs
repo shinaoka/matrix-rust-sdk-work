@@ -325,7 +325,7 @@ impl SyncTaskSupervisor {
                 let has_unknown_token = report.has_unknown_token();
 
                 if let Some(error) = report.error {
-                    if offline_mode && !has_unknown_token {
+                    if offline_mode & !has_unknown_token {
                         state.set(State::Offline(Arc::new(error)));
 
                         let client = room_list_service.client();
@@ -662,7 +662,8 @@ impl SyncService {
         match inner.state.get() {
             // If we're already running, there's nothing to do.
             State::Running => {}
-            // If we're in the offline mode, first stop the service and then start it again.
+            // If we're in the offline mode, first stop the service and then
+            // start it again.
             State::Offline(_) => {
                 inner
                     .restart(self.room_list_service.clone(), self.encryption_sync_permit.clone())

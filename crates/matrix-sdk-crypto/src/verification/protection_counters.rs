@@ -75,13 +75,3 @@ pub fn incoming_verification_request_protection_counters()
         suppressed_sas_start_replays: SUPPRESSED_SAS_START_REPLAYS.load(Ordering::Relaxed),
     }
 }
-
-/// Reset the protection counters. Only available with the `testing` feature, so
-/// that a test can observe the counters it produces.
-#[cfg(feature = "testing")]
-pub fn reset_incoming_verification_request_protection_counters() {
-    UNKNOWN_SENDER_DEFERRED.store(0, Ordering::Relaxed);
-    KEY_QUERY_REPLAYS.store(0, Ordering::Relaxed);
-    RELEASED_DELIVERIES.store(0, Ordering::Relaxed);
-    SUPPRESSED_SAS_START_REPLAYS.store(0, Ordering::Relaxed);
-}
