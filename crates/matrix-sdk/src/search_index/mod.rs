@@ -1109,9 +1109,9 @@ async fn parse_timeline_event(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Arc};
+    use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
-    use matrix_sdk_search::index::{IndexableEvent, RoomIndexOperation};
+    use matrix_sdk_search::index::{IndexableEvent, RoomIndexOperation, builder::RoomIndexBuilder};
     use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
     use ruma::{
         event_id,
@@ -1282,16 +1282,22 @@ mod tests {
         let room_id = room_id!("!room_id:localhost");
         let event_id = event_id!("$event_id:localhost");
         let user_id = user_id!("@user_id:localhost");
-        let dir = tempfile::tempdir().unwrap();
+        let store_kind = SearchIndexStoreKind::encrypted_directory_ngram(
+            PathBuf::from("unused"),
+            "a password".to_owned(),
+            2,
+            4,
+        )
+        .expect("ngram bounds should be valid");
+        let SearchIndexStoreKind::EncryptedDirectoryWithConfig(_, _, config) = store_kind else {
+            panic!("expected a store kind with a config");
+        };
+        // Build the room index in memory: on disk, its directory is named after
+        // the room ID, and Windows rejects the colon.
+        let room_index = RoomIndexBuilder::new_in_memory(room_id).config(config).build();
         let index = SearchIndex::new(
-            Arc::new(Mutex::new(HashMap::new())),
-            SearchIndexStoreKind::encrypted_directory_ngram(
-                dir.path().to_owned(),
-                "a password".to_owned(),
-                2,
-                4,
-            )
-            .expect("ngram bounds should be valid"),
+            Arc::new(Mutex::new(HashMap::from([(room_id.to_owned(), room_index)]))),
+            SearchIndexStoreKind::InMemory,
         );
         let event = EventFactory::new()
             .room(room_id)
