@@ -64,7 +64,11 @@ pub use latest_event::bench_new_remote;
 pub(crate) use latest_event::filter_timeline_event;
 use latest_event::{LatestEvent, With};
 pub use latest_event::{LatestEventValue, LocalLatestEventValue, RemoteLatestEventValue};
-use matrix_sdk_base::{RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, timer};
+use matrix_sdk_base::{
+    RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons,
+    event_cache::store::read_attribution::{PersistedReadContext, PersistedReadOrigin},
+    timer,
+};
 use matrix_sdk_common::executor::{AbortOnDrop, JoinHandleExt as _, spawn};
 use room_latest_events::{RoomLatestEvents, RoomLatestEventsWriteGuard};
 use ruma::{EventId, OwnedRoomId, RoomId};
@@ -131,11 +135,11 @@ impl LatestEvents {
         .abort_on_drop();
 
         // The task computing the new latest events.
-        let computation_task_handle = spawn(compute_latest_events_task(
-            registered_rooms.clone(),
-            latest_event_queue_receiver,
-        ))
-        .abort_on_drop();
+        let computation_task_handle =
+            spawn(PersistedReadContext::root(PersistedReadOrigin::LatestEvent).scope(
+                compute_latest_events_task(registered_rooms.clone(), latest_event_queue_receiver),
+            ))
+            .abort_on_drop();
 
         Self {
             state: Arc::new(LatestEventsState {

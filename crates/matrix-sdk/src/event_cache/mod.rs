@@ -41,7 +41,10 @@ use std::{
 use matrix_sdk_base::{
     cross_process_lock::{CrossProcessLockError, MappedCrossProcessLockState},
     event_cache::{
-        store::{EventCacheStoreError, EventCacheStoreLock},
+        store::{
+            EventCacheStoreError, EventCacheStoreLock,
+            read_attribution::{PersistedReadContext, PersistedReadOrigin, with_read_origin},
+        },
         thread::ThreadInfo,
     },
     linked_chunk::lazy_loader::LazyLoaderError,
@@ -82,7 +85,6 @@ pub use redecryptor::{
 };
 pub use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
-pub(crate) use self::caches::room::RFindMapOutcome;
 pub use self::{
     back_pagination_queue::BackPaginationQueue,
     caches::{
@@ -92,6 +94,7 @@ pub use self::{
         pinned_events::PinnedEventsCache,
         room::{
             EventLocalWindow,
+            RFindMapOutcome,
             RoomEventCache,
             RoomEventCacheGenericUpdate,
             RoomEventCacheUpdate,
@@ -277,9 +280,11 @@ impl EventCacheDropHandles {
         let auto_shrink_linked_chunk_task = task_monitor
             .spawn_infinite_task(
                 "event_cache::auto_shrink_linked_chunk_task",
-                tasks::auto_shrink_linked_chunk_task(
-                    Arc::downgrade(event_cache_inner),
-                    auto_shrink_receiver,
+                PersistedReadContext::root(PersistedReadOrigin::Maintenance).scope(
+                    tasks::auto_shrink_linked_chunk_task(
+                        Arc::downgrade(event_cache_inner),
+                        auto_shrink_receiver,
+                    ),
                 ),
             )
             .abort_on_drop();
@@ -301,10 +306,12 @@ impl EventCacheDropHandles {
             .task_monitor()
             .spawn_infinite_task(
                 "event_cache::search_indexing",
-                tasks::search_indexing_task(
-                    event_cache_inner.client.clone(),
-                    search_index_receiver,
-                    event_cache_inner.live_search_batching,
+                PersistedReadContext::root(PersistedReadOrigin::LiveIndexing).scope(
+                    tasks::search_indexing_task(
+                        event_cache_inner.client.clone(),
+                        search_index_receiver,
+                        event_cache_inner.live_search_batching,
+                    ),
                 ),
             )
             .abort_on_drop();
@@ -818,7 +825,7 @@ impl EventCache {
     /// This method is `pub` because the `testing` feature is turned on.
     #[cfg(feature = "testing")]
     pub async fn handle_room_updates(&self, updates: RoomUpdates) -> Result<()> {
-        self.inner.handle_room_updates(updates).await
+        with_read_origin(PersistedReadOrigin::Sync, self.inner.handle_room_updates(updates)).await
     }
 
     /// Handle [`RoomUpdates`], i.e. the entry point of the `EventCache` for
@@ -827,7 +834,7 @@ impl EventCache {
     /// This method is `pub(crate)` because the `testing` feature is turned off.
     #[cfg(not(feature = "testing"))]
     pub(crate) async fn handle_room_updates(&self, updates: RoomUpdates) -> Result<()> {
-        self.inner.handle_room_updates(updates).await
+        with_read_origin(PersistedReadOrigin::Sync, self.inner.handle_room_updates(updates)).await
     }
 
     /// Snapshot the privacy-safe late-decryption state of the redecryptor.

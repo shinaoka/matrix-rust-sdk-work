@@ -111,7 +111,7 @@ serde_bytes.workspace = true
 serde_json.workspace = true
 strass = { workspace = true, optional = true }
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 tokio-util.workspace = true
 tracing.workspace = true
 unicode-normalization.workspace = true

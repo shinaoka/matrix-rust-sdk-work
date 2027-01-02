@@ -22,7 +22,13 @@ use futures_util::{
     future::{Either, Shared, ready},
 };
 use matrix_sdk_base::{
-    SendOutsideWasm, SyncOutsideWasm, event_cache::Event, executor::AbortOnDrop, timeout::timeout,
+    SendOutsideWasm, SyncOutsideWasm,
+    event_cache::{
+        Event,
+        store::read_attribution::{PersistedReadContext, PersistedReadOrigin},
+    },
+    executor::AbortOnDrop,
+    timeout::timeout,
 };
 use matrix_sdk_common::executor::spawn;
 use tracing::{debug, instrument, trace, warn};
@@ -155,7 +161,10 @@ where
 
         let this = self.clone();
 
-        let fut: Pin<Box<dyn SharedPaginationFuture>> = Box::pin(async move {
+        // The future is shared with a spawned task: give it the origin of the
+        // caller that starts it.
+        let read_context = PersistedReadContext::current_or(PersistedReadOrigin::Pagination);
+        let fut: Pin<Box<dyn SharedPaginationFuture>> = Box::pin(read_context.scope(async move {
             let _operation_guard = if let Some(lock) = this.cache.pagination_operation_lock() {
                 Some(lock.read_owned().await)
             } else {
@@ -178,7 +187,7 @@ where
 
                 None => Ok(None),
             }
-        });
+        }));
 
         let shared_task = fut.shared();
 

@@ -133,6 +133,7 @@ use matrix_sdk_base::{
         types::events::room::encrypted::EncryptedEvent,
     },
     deserialized_responses::{DecryptedRoomEvent, TimelineEvent, TimelineEventKind},
+    event_cache::store::read_attribution::{PersistedReadContext, PersistedReadOrigin},
     locks::Mutex,
     task_monitor::BackgroundTaskHandle,
     timer,
@@ -1318,20 +1319,23 @@ impl Redecryptor {
 
         let main_task = client
             .task_monitor()
-            .spawn_infinite_task("event_cache::redecryptor", async {
-                let request_redecryption_stream = UnboundedReceiverStream::new(receiver);
+            .spawn_infinite_task(
+                "event_cache::redecryptor",
+                PersistedReadContext::root(PersistedReadOrigin::LateDecryption).scope(async {
+                    let request_redecryption_stream = UnboundedReceiverStream::new(receiver);
 
-                Self::main_redecryptor_task(
-                    cache,
-                    request_redecryption_stream,
-                    linked_chunk_stream,
-                    backup_state_stream,
-                    collator,
-                    collator_notify,
-                    late_decryption_counters,
-                )
-                .await;
-            })
+                    Self::main_redecryptor_task(
+                        cache,
+                        request_redecryption_stream,
+                        linked_chunk_stream,
+                        backup_state_stream,
+                        collator,
+                        collator_notify,
+                        late_decryption_counters,
+                    )
+                    .await;
+                }),
+            )
             .abort_on_drop();
 
         Self { main_task, collator_task }

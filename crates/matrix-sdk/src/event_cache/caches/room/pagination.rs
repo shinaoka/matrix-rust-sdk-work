@@ -30,7 +30,10 @@ use std::{
 use eyeball::{SharedObservable, Subscriber};
 use futures_core::{Stream, ready};
 use matrix_sdk_base::{
-    event_cache::{Event, Gap},
+    event_cache::{
+        Event, Gap,
+        store::read_attribution::{PersistedReadContext, PersistedReadOrigin},
+    },
     linked_chunk::{ChunkContent, ChunkIdentifier, LinkedChunkId, RawChunk, Update},
 };
 use matrix_sdk_common::executor::spawn;
@@ -677,9 +680,10 @@ impl RoomPagination {
     ) -> Result<RoomTimelineGapRepairResult> {
         let pagination = self.clone();
         let descriptor = descriptor.clone();
-        let task = spawn(async move {
+        let read_context = PersistedReadContext::current_or(PersistedReadOrigin::GapRepair);
+        let task = spawn(read_context.scope(async move {
             pagination.repair_timeline_gap_inner(&descriptor, budget, projection).await
-        });
+        }));
 
         task.await.expect("targeted room-timeline gap repair task panicked")
     }

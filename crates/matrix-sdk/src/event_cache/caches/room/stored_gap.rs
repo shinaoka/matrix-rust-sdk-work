@@ -25,7 +25,13 @@
 use std::{fmt, sync::Arc};
 
 use matrix_sdk_base::{
-    event_cache::{Event, Gap, store::EventCacheStoreLockGuard},
+    event_cache::{
+        Event, Gap,
+        store::{
+            EventCacheStoreLockGuard,
+            read_attribution::{PersistedReadContext, PersistedReadOrigin},
+        },
+    },
     linked_chunk::{ChunkContent, ChunkIdentifier, LinkedChunkId, RawChunk},
 };
 use matrix_sdk_common::executor::spawn;
@@ -157,7 +163,8 @@ impl RoomPagination {
         // writing to the store and publishing what changed.
         let cache = cache.clone();
         let gap = gap.clone();
-        spawn(async move {
+        let read_context = PersistedReadContext::current_or(PersistedReadOrigin::GapRepair);
+        spawn(read_context.scope(async move {
             let _operation_guard = operation_guard;
             let transition = store_answer(&cache, &gap, events, new_token, &mut counts).await;
             // Writing made the last chunk resident.
@@ -167,7 +174,7 @@ impl RoomPagination {
                 event_cache.inner.state.unload_unretained_history(Some(&cache.room_id)).await?;
             }
             outcome(transition?, counts)
-        })
+        }))
         .await
         .expect("storing what was missing at a gap panicked")
     }

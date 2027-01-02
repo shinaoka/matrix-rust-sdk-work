@@ -32,6 +32,7 @@ use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, events::relation::Relatio
 use super::{
     super::{Event, Gap, thread::ThreadInfo},
     EventCacheStoreError, PersistedChunkTopology, PersistedEventReadDiagnostics,
+    read_attribution::PersistedReadAttribution,
 };
 
 /// A default capacity for linked chunks, when manipulating in conjunction with
@@ -257,6 +258,12 @@ pub trait EventCacheStore: AsyncTraitDeps {
     #[doc(hidden)]
     fn persisted_event_read_diagnostics(&self) -> PersistedEventReadDiagnostics {
         PersistedEventReadDiagnostics::default()
+    }
+
+    /// The reads of the persisted history, by origin.
+    #[doc(hidden)]
+    fn persisted_read_attribution(&self) -> PersistedReadAttribution {
+        PersistedReadAttribution::default()
     }
 
     /// Load the [`ThreadInfo`] associated to `room_id` and `thread_id`.
@@ -544,6 +551,10 @@ impl<T: EventCacheStore> EventCacheStore for EraseEventCacheStoreError<T> {
 
     fn persisted_event_read_diagnostics(&self) -> PersistedEventReadDiagnostics {
         self.0.persisted_event_read_diagnostics()
+    }
+
+    fn persisted_read_attribution(&self) -> PersistedReadAttribution {
+        self.0.persisted_read_attribution()
     }
 
     async fn load_thread_info(

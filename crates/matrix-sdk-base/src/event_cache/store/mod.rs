@@ -31,6 +31,8 @@ mod controlled_memory_store;
 #[macro_use]
 pub mod integration_tests;
 mod memory_store;
+#[doc(hidden)]
+pub mod read_attribution;
 mod stored_event_watch;
 mod traits;
 
@@ -163,6 +165,13 @@ impl EventCacheStoreLock {
     /// Reopen the store after a close.
     pub async fn reopen(&self) -> Result<(), EventCacheStoreError> {
         self.store.reopen().await
+    }
+
+    /// The reads of the persisted history, by origin. It doesn't wait for the
+    /// lock.
+    #[doc(hidden)]
+    pub fn persisted_read_attribution(&self) -> read_attribution::PersistedReadAttribution {
+        self.store.persisted_read_attribution()
     }
 
     /// Acquire a spin lock (see [`CrossProcessLock::spin_lock`]).

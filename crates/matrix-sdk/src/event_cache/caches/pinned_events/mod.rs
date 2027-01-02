@@ -20,7 +20,10 @@ use eyeball_im::VectorDiff;
 use futures_util::{StreamExt as _, stream};
 use matrix_sdk_base::{
     apply_redaction,
-    event_cache::{Event, Gap},
+    event_cache::{
+        Event, Gap,
+        store::read_attribution::{PersistedReadContext, PersistedReadOrigin},
+    },
     linked_chunk::{LinkedChunkId, OwnedLinkedChunkId, Position, Update},
     serde_helpers::{extract_redaction_target, extract_relation},
     sync::Timeline,
@@ -530,7 +533,8 @@ impl PinnedEventsCache {
             .task_monitor()
             .spawn_infinite_task(
                 "pinned_event_listener_task",
-                Self::pinned_event_listener_task(room, inner.clone()),
+                PersistedReadContext::root(PersistedReadOrigin::Hydration)
+                    .scope(Self::pinned_event_listener_task(room, inner.clone())),
             )
             .abort_on_drop();
 

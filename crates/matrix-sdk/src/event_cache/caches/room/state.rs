@@ -28,7 +28,13 @@ use eyeball::SharedObservable;
 use eyeball_im::VectorDiff;
 use matrix_sdk_base::{
     RoomInfoNotableUpdateReasons, apply_redaction,
-    event_cache::{Event, Gap, store::EventCacheStoreLockGuard},
+    event_cache::{
+        Event, Gap,
+        store::{
+            EventCacheStoreLockGuard,
+            read_attribution::{PersistedReadOrigin, with_read_origin},
+        },
+    },
     linked_chunk::{
         ChunkContent, ChunkIdentifierGenerator, LinkedChunkId, OwnedLinkedChunkId, Position,
         RawChunk, Update, lazy_loader,
@@ -1542,15 +1548,18 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         let carry_over = state
             .unread_counts_partial
             .then(|| if state.post_processing_live_sync_batch { batch } else { &[][..] });
-        let receipt_resident = compute_room_unread_counts(
-            &state.own_user_id,
-            receipt_event,
-            state.room_linked_chunk.unread_index().expect("the room has an unread index"),
-            &self.store,
-            &RoomReceiptScope { room_id: &state.room_id, state_store: client.state_store() },
-            &mut read_receipts,
-            state.back_pagination_queue.as_ref(),
-            carry_over,
+        let receipt_resident = with_read_origin(
+            PersistedReadOrigin::Receipts,
+            compute_room_unread_counts(
+                &state.own_user_id,
+                receipt_event,
+                state.room_linked_chunk.unread_index().expect("the room has an unread index"),
+                &self.store,
+                &RoomReceiptScope { room_id: &state.room_id, state_store: client.state_store() },
+                &mut read_receipts,
+                state.back_pagination_queue.as_ref(),
+                carry_over,
+            ),
         )
         .await?;
 

@@ -129,7 +129,7 @@ impl fmt::Debug for RoomTimelineSyncObservation {
 
 /// The outcome of [`RoomEventCache::rfind_map_event_until_gap_by`].
 #[derive(Debug)]
-pub(crate) enum RFindMapOutcome<O> {
+pub enum RFindMapOutcome<O> {
     /// An event matched the predicate.
     Found(O),
 
@@ -382,8 +382,13 @@ impl RoomEventCache {
     /// room.
     ///
     /// Contrary to [`Self::rfind_map_event_in_memory_by`], it also reads up to
-    /// `max_stored_chunkds` stored chunks preceding the in-memory ones.
-    pub(crate) async fn rfind_map_event_until_gap_by<O, P>(
+    /// `max_stored_chunks` stored chunks preceding the in-memory ones. They
+    /// never become resident, so this works the same on a room whose history
+    /// was unloaded.
+    ///
+    /// Matrix desktop fork patch surface (Koushi #2614, #2918): upstream keeps
+    /// this private.
+    pub async fn rfind_map_event_until_gap_by<O, P>(
         &self,
         max_stored_chunks: usize,
         predicate: P,
@@ -397,30 +402,6 @@ impl RoomEventCache {
             .await?
             .rfind_map_event_until_gap_by(max_stored_chunks, predicate)
             .await
-    }
-
-    /// Like [`Self::rfind_map_event_in_memory_by`], but when nothing in memory
-    /// matches it carries on through at most `max_stored_chunks` stored chunks
-    /// (up to a gap or the start of the room). The stored chunks are read
-    /// transiently and never become resident, so this works the same on a
-    /// room whose history was unloaded.
-    ///
-    /// Matrix desktop fork patch surface (Koushi #2614): not part of upstream
-    /// matrix-sdk.
-    pub async fn rfind_map_event_with_store_by<O, P>(
-        &self,
-        max_stored_chunks: usize,
-        predicate: P,
-    ) -> Result<Option<O>>
-    where
-        P: FnMut(&Event) -> Option<O>,
-    {
-        Ok(match self.rfind_map_event_until_gap_by(max_stored_chunks, predicate).await? {
-            RFindMapOutcome::Found(found) => Some(found),
-            RFindMapOutcome::ReachedGap
-            | RFindMapOutcome::ReachedStart
-            | RFindMapOutcome::ReachedLimit => None,
-        })
     }
 
     /// Try to find an event by ID in this room.

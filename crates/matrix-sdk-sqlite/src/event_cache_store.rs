@@ -19,6 +19,7 @@
 //! An SQLite-based backend for the [`EventCacheStore`].
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     fmt,
     iter::once,
@@ -28,6 +29,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant,
 };
 
 use async_trait::async_trait;
@@ -40,6 +42,11 @@ use matrix_sdk_base::{
         store::{
             DeferredSearchPage, DeferredSearchRoom, EventCacheStore, PersistedChunkTopology,
             PersistedEventReadDiagnostics, extract_event_relation,
+            read_attribution::{
+                PersistedChunkChanges, PersistedReadAttribution, PersistedReadContext,
+                PersistedReadLedger, PersistedReadOperation, PersistedReadRecord,
+                PersistedReadScope, PersistedReadWork,
+            },
         },
         thread::ThreadInfo,
     },
@@ -290,9 +297,71 @@ fn current_thread_cpu_nanos() -> u64 {
     }
 }
 
+/// A read of the persisted history that has an origin, but hasn't started.
+///
+/// The origin belongs to the async task, and the read is done on a database
+/// thread: this carries the one to the other.
+struct PendingRead {
+    ledger: Arc<PersistedReadLedger>,
+    context: PersistedReadContext,
+    operation: PersistedReadOperation,
+    scope: Option<PersistedReadScope>,
+}
+
+impl PendingRead {
+    fn start(self) -> ActiveRead {
+        ActiveRead { read: self, started: Instant::now(), work: RefCell::default() }
+    }
+}
+
+/// A read in progress. It is counted once, when it ends, also if it finds
+/// nothing or fails.
+struct ActiveRead {
+    read: PendingRead,
+    started: Instant,
+    work: RefCell<PersistedReadWork>,
+}
+
+impl ActiveRead {
+    /// Count the opening of a chunk, whole or up to a position.
+    fn open_chunk(&self, chunk_id: ChunkIdentifier, before_position: Option<u64>) {
+        let mut work = self.work.borrow_mut();
+        work.body_opens += 1;
+        if let Some(scope) = self.read.scope {
+            self.read.ledger.observe_chunk(scope, chunk_id.index(), before_position, &mut work);
+        }
+    }
+
+    /// Count events that are read on their own.
+    fn open_event(&self, encoded: &[u8]) {
+        self.work.borrow_mut().body_opens += 1;
+        self.row(encoded);
+    }
+
+    /// Count an event to decode.
+    fn row(&self, encoded: &[u8]) {
+        let mut work = self.work.borrow_mut();
+        work.rows += 1;
+        work.bytes += encoded.len() as u64;
+    }
+}
+
+impl Drop for ActiveRead {
+    fn drop(&mut self) {
+        let mut work = *self.work.borrow();
+        work.elapsed = self.started.elapsed();
+        self.read.ledger.record(&PersistedReadRecord {
+            context: self.read.context,
+            operation: self.read.operation,
+            work,
+        });
+    }
+}
+
 struct ChunkLoadContext<'a> {
     encryption: &'a Encryption,
     counters: &'a PersistedReadCounters,
+    read: &'a ActiveRead,
 }
 
 /// An SQLite-based event cache store.
@@ -315,6 +384,9 @@ pub struct SqliteEventCacheStore {
 
     /// Content-free aggregate counters for persisted event-body reads.
     read_counters: Arc<PersistedReadCounters>,
+
+    /// Who asked for the reads.
+    read_ledger: Arc<PersistedReadLedger>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -403,7 +475,30 @@ impl SqliteEventCacheStore {
             pool_config,
             runtime_config,
             read_counters: Arc::new(PersistedReadCounters::default()),
+            read_ledger: Arc::new(PersistedReadLedger::default()),
         })
+    }
+
+    /// Prepare a read for the origin of the current task.
+    fn pending_read(&self, operation: PersistedReadOperation) -> PendingRead {
+        PendingRead {
+            ledger: self.read_ledger.clone(),
+            context: PersistedReadContext::current(),
+            operation,
+            scope: None,
+        }
+    }
+
+    /// Like [`Self::pending_read`], for the chunks of a linked chunk.
+    fn pending_chunk_read(
+        &self,
+        operation: PersistedReadOperation,
+        linked_chunk_id: &LinkedChunkId<'_>,
+    ) -> PendingRead {
+        PendingRead {
+            scope: Some(self.read_ledger.scope(linked_chunk_id)),
+            ..self.pending_read(operation)
+        }
     }
 
     /// Acquire a connection for executing read operations.
@@ -543,6 +638,8 @@ struct BoundaryWalk<'a> {
     is_gap: &'a HashMap<u64, bool>,
     /// Running count of decoded event bodies.
     decoded: &'a mut usize,
+    /// The read this walk is a part of.
+    read: &'a ActiveRead,
 }
 
 /// Walk the chunk links from `start` in `direction` until an event chunk
@@ -583,6 +680,7 @@ fn walk_boundary(
             ChunkIdentifier::new(neighbor),
             direction,
             walk.decoded,
+            walk.read,
         )? {
             return Ok(Some((neighbor, event)));
         }
@@ -596,6 +694,7 @@ fn decode_event_rows(
     rows: impl Iterator<Item = rusqlite::Result<Vec<u8>>>,
     counters: &PersistedReadCounters,
     bounded: bool,
+    read: &ActiveRead,
 ) -> Result<Vec<Event>> {
     let cpu_start = current_thread_cpu_nanos();
     let mut events = Vec::new();
@@ -604,6 +703,7 @@ fn decode_event_rows(
     for event_data in rows {
         let event_data = event_data?;
         bytes = bytes.saturating_add(event_data.len() as u64);
+        read.row(&event_data);
         events.push(encryption.decode_event(&event_data)?);
     }
 
@@ -620,6 +720,7 @@ trait TransactionExtForLinkedChunks {
         chunk_id: ChunkIdentifier,
         direction: BoundaryDirection,
         decoded: &mut usize,
+        read: &ActiveRead,
     ) -> Result<Option<Event>>;
 
     fn rebuild_chunk(
@@ -645,6 +746,7 @@ trait TransactionExtForLinkedChunks {
         linked_chunk_id: &Key,
         chunk_id: ChunkIdentifier,
         counters: &PersistedReadCounters,
+        read: &ActiveRead,
     ) -> Result<Vec<Event>>;
 
     fn load_events_content_before_position(
@@ -654,6 +756,7 @@ trait TransactionExtForLinkedChunks {
         chunk_id: ChunkIdentifier,
         before_position: u64,
         counters: &PersistedReadCounters,
+        read: &ActiveRead,
     ) -> Result<Vec<Event>>;
 }
 
@@ -681,8 +784,13 @@ impl TransactionExtForLinkedChunks for Transaction<'_> {
 
             CHUNK_TYPE_EVENT_TYPE_STRING => {
                 // It's events!
-                let events =
-                    self.load_events_content(encryption, linked_chunk_id, id, load.counters)?;
+                let events = self.load_events_content(
+                    encryption,
+                    linked_chunk_id,
+                    id,
+                    load.counters,
+                    load.read,
+                )?;
                 Ok(RawChunk {
                     content: ChunkContent::Items(events),
                     previous,
@@ -732,6 +840,7 @@ impl TransactionExtForLinkedChunks for Transaction<'_> {
         chunk_id: ChunkIdentifier,
         direction: BoundaryDirection,
         decoded: &mut usize,
+        read: &ActiveRead,
     ) -> Result<Option<Event>> {
         let order = direction.order_clause();
         let base_sql = format!(
@@ -751,6 +860,7 @@ impl TransactionExtForLinkedChunks for Transaction<'_> {
             )
             .optional()?;
         if let Some(encoded) = maybe_encoded {
+            read.open_event(&encoded);
             let event = encryption.decode_event(&encoded)?;
             *decoded += 1;
             if event.event_id().is_some() {
@@ -764,7 +874,9 @@ impl TransactionExtForLinkedChunks for Transaction<'_> {
             .prepare(&base_sql)?
             .query_map((&linked_chunk_id, chunk_id.index()), |row| row.get::<_, Vec<u8>>(0))?
         {
-            let event = encryption.decode_event(&encoded?)?;
+            let encoded = encoded?;
+            read.row(&encoded);
+            let event = encryption.decode_event(&encoded)?;
             *decoded += 1;
             if event.event_id().is_some() {
                 return Ok(Some(event));
@@ -780,6 +892,7 @@ impl TransactionExtForLinkedChunks for Transaction<'_> {
         linked_chunk_id: &Key,
         chunk_id: ChunkIdentifier,
         counters: &PersistedReadCounters,
+        read: &ActiveRead,
     ) -> Result<Vec<Event>> {
         let mut statement = self.prepare(
             "SELECT events.content \
@@ -789,7 +902,8 @@ impl TransactionExtForLinkedChunks for Transaction<'_> {
         )?;
         let rows = statement
             .query_map((chunk_id.index(), &linked_chunk_id), |row| row.get::<_, Vec<u8>>(0))?;
-        decode_event_rows(encryption, rows, counters, false)
+        read.open_chunk(chunk_id, None);
+        decode_event_rows(encryption, rows, counters, false, read)
     }
 
     fn load_events_content_before_position(
@@ -799,6 +913,7 @@ impl TransactionExtForLinkedChunks for Transaction<'_> {
         chunk_id: ChunkIdentifier,
         before_position: u64,
         counters: &PersistedReadCounters,
+        read: &ActiveRead,
     ) -> Result<Vec<Event>> {
         // Seek the chunk's primary key up to, but excluding, the anchor
         // position so already-processed bodies are not read or decoded.
@@ -807,7 +922,8 @@ impl TransactionExtForLinkedChunks for Transaction<'_> {
             .query_map((chunk_id.index(), &linked_chunk_id, before_position), |row| {
                 row.get::<_, Vec<u8>>(0)
             })?;
-        decode_event_rows(encryption, rows, counters, true)
+        read.open_chunk(chunk_id, Some(before_position));
+        decode_event_rows(encryption, rows, counters, true, read)
     }
 }
 
@@ -1151,6 +1267,7 @@ impl EventCacheStore for SqliteEventCacheStore {
 
         // Use a single transaction throughout this function, so that either all
         // updates work, or none is taken into account.
+        let changes = PersistedChunkChanges::from_updates(&updates);
         self.write().await?.with_immediate_transaction::<_, Self::Error, _>(move |txn| {
             if let Some(room) = deferred_room {
                 let queued_ms: u64 = MilliSecondsSinceUnixEpoch::now().get().into();
@@ -1551,14 +1668,18 @@ impl EventCacheStore for SqliteEventCacheStore {
         })
         .await?;
 
+        self.read_ledger.note_updates(&linked_chunk_id, &changes);
+
         Ok(())
     }
 
     async fn deferred_search_rooms(&self) -> Result<Vec<DeferredSearchRoom>, Self::Error> {
+        let read = self.pending_read(PersistedReadOperation::Metadata);
         let encryption = self.encryption.clone();
         self.read()
             .await?
             .with_transaction(move |txn| -> Result<_> {
+                let _read = read.start();
                 let mut statement = txn.prepare_cached(
                     "SELECT rooms.room_id,
                         (SELECT MIN(queued_ms) FROM deferred_search WHERE room_key = rooms.room_key),
@@ -1587,11 +1708,13 @@ impl EventCacheStore for SqliteEventCacheStore {
         through: i64,
         limit: usize,
     ) -> Result<Option<DeferredSearchPage>, Self::Error> {
+        let read = self.pending_read(PersistedReadOperation::SearchBacklog);
         let room_key = self.encryption.encode_room_id(keys::EVENTS, room);
         let encryption = self.encryption.clone();
         self.read()
             .await?
             .with_transaction(move |txn| -> Result<_> {
+                let read = read.start();
                 let mut statement = txn.prepare_cached(
                     "SELECT pending.sequence, events.content
                      FROM deferred_search AS pending
@@ -1610,6 +1733,7 @@ impl EventCacheStore for SqliteEventCacheStore {
                     });
                     page.through = row.get(0)?;
                     if let Some(content) = row.get::<_, Option<Vec<u8>>>(1)? {
+                        read.open_event(&content);
                         page.events.push(encryption.decode_event(&content)?);
                     }
                 }
@@ -1648,11 +1772,13 @@ impl EventCacheStore for SqliteEventCacheStore {
         room: &RoomId,
         events: Vec<OwnedEventId>,
     ) -> Result<Vec<OwnedEventId>, Self::Error> {
+        let read = self.pending_read(PersistedReadOperation::Metadata);
         let encryption = self.encryption.clone();
         let room_key = encryption.encode_room_id(keys::EVENTS, room);
         self.read()
             .await?
             .with_transaction(move |txn| -> Result<_> {
+                let _read = read.start();
                 let mut statement = txn.prepare_cached(
                     "SELECT 1 FROM deferred_search WHERE room_key = ?1 AND event_id = ?2",
                 )?;
@@ -1673,6 +1799,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         &self,
         linked_chunk_id: LinkedChunkId<'_>,
     ) -> Result<Vec<RawChunk<Event, Gap>>, Self::Error> {
+        let read = self.pending_chunk_read(PersistedReadOperation::AllChunks, &linked_chunk_id);
         let _timer = timer!("method");
 
         let hashed_linked_chunk_id =
@@ -1684,10 +1811,11 @@ impl EventCacheStore for SqliteEventCacheStore {
             .read()
             .await?
             .with_transaction(move |txn| -> Result<_> {
+                let read = read.start();
                 let mut items = Vec::new();
 
                 // Use `ORDER BY id` to get a deterministic ordering for testing purposes.
-                let load = ChunkLoadContext { encryption: &encryption, counters: &counters };
+                let load = ChunkLoadContext { encryption: &encryption, counters: &counters, read: &read };
                 for data in txn
                     .prepare(
                         "SELECT id, previous, next, type FROM linked_chunks WHERE linked_chunk_id = ? ORDER BY id",
@@ -1718,6 +1846,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         &self,
         linked_chunk_id: LinkedChunkId<'_>,
     ) -> Result<PersistedChunkTopology, Self::Error> {
+        let read = self.pending_chunk_read(PersistedReadOperation::Topology, &linked_chunk_id);
         let _timer = timer!("method");
 
         let hashed_linked_chunk_id =
@@ -1727,6 +1856,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         // All reads share one transaction so a concurrent writer cannot mix
         // topology with boundary events.
         self.read().await?.with_transaction(move |txn| -> Result<_> {
+            let read = read.start();
             let rows = txn
                 .prepare(
                     "SELECT id, previous, next, type FROM linked_chunks WHERE linked_chunk_id = ? ORDER BY id",
@@ -1779,7 +1909,12 @@ impl EventCacheStore for SqliteEventCacheStore {
             let mut last: HashMap<u64, Event> = HashMap::new();
             let mut decoded = 0usize;
 
-            let mut walk = BoundaryWalk { links: &links, is_gap: &is_gap, decoded: &mut decoded };
+            let mut walk = BoundaryWalk {
+                links: &links,
+                is_gap: &is_gap,
+                decoded: &mut decoded,
+                read: &read,
+            };
             for (identifier, _, _, chunk_type) in &rows {
                 if chunk_type != CHUNK_TYPE_GAP_TYPE_STRING {
                     continue;
@@ -1851,10 +1986,12 @@ impl EventCacheStore for SqliteEventCacheStore {
         &self,
         linked_chunk_id: LinkedChunkId<'_>,
     ) -> Result<Vec<ChunkMetadata>, Self::Error> {
+        let read = self.pending_chunk_read(PersistedReadOperation::Metadata, &linked_chunk_id);
         let hashed_id = self.encryption.encode_linked_chunk(keys::LINKED_CHUNKS, &linked_chunk_id);
         self.read()
             .await?
             .with_transaction(move |txn| -> Result<_> {
+                let _read = read.start();
                 Ok(txn
                     .prepare(CHUNK_METADATA_SQL)?
                     .query_map((&hashed_id,), |row| {
@@ -1875,6 +2012,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         &self,
         linked_chunk_id: LinkedChunkId<'_>,
     ) -> Result<(Option<RawChunk<Event, Gap>>, ChunkIdentifierGenerator), Self::Error> {
+        let read = self.pending_chunk_read(PersistedReadOperation::TailChunk, &linked_chunk_id);
         let _timer = timer!("method");
 
         let hashed_linked_chunk_id =
@@ -1886,6 +2024,7 @@ impl EventCacheStore for SqliteEventCacheStore {
             .read()
             .await?
             .with_transaction(move |txn| -> Result<_> {
+                let read = read.start();
                 // The maximum ID seeds the generator and tells us whether there
                 // are any chunks. The ID order is unrelated to timeline order.
                 let observed_max_identifier: Option<u64> = txn.query_one(
@@ -1940,7 +2079,7 @@ impl EventCacheStore for SqliteEventCacheStore {
                 };
 
                 // Build the chunk.
-                let load = ChunkLoadContext { encryption: &encryption, counters: &counters };
+                let load = ChunkLoadContext { encryption: &encryption, counters: &counters, read: &read };
                 let last_chunk = txn.rebuild_chunk(
                     &load,
                     &hashed_linked_chunk_id,
@@ -1961,6 +2100,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         linked_chunk_id: LinkedChunkId<'_>,
         before_chunk_identifier: ChunkIdentifier,
     ) -> Result<Option<RawChunk<Event, Gap>>, Self::Error> {
+        let read = self.pending_chunk_read(PersistedReadOperation::PreviousChunk, &linked_chunk_id);
         let _timer = timer!("method");
 
         let hashed_linked_chunk_id =
@@ -1971,6 +2111,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         self.read()
             .await?
             .with_transaction(move |txn| -> Result<_> {
+                let read = read.start();
                 // Find the chunk before the chunk identified by `before_chunk_identifier`.
                 let Some((chunk_identifier, previous_chunk, next_chunk, chunk_type)) = txn
                     .prepare(PREVIOUS_CHUNK_SQL)?
@@ -1985,7 +2126,8 @@ impl EventCacheStore for SqliteEventCacheStore {
                 };
 
                 // Build the chunk.
-                let load = ChunkLoadContext { encryption: &encryption, counters: &counters };
+                let load =
+                    ChunkLoadContext { encryption: &encryption, counters: &counters, read: &read };
                 let last_chunk = txn.rebuild_chunk(
                     &load,
                     &hashed_linked_chunk_id,
@@ -2007,6 +2149,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         chunk_id: ChunkIdentifier,
         before_position: u64,
     ) -> Result<Option<RawChunk<Event, Gap>>, Self::Error> {
+        let read = self.pending_chunk_read(PersistedReadOperation::PartialChunk, &linked_chunk_id);
         let _timer = timer!("method");
 
         let hashed_linked_chunk_id =
@@ -2017,6 +2160,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         self.read()
             .await?
             .with_transaction(move |txn| -> Result<_> {
+                let read = read.start();
                 let Some((chunk_identifier, previous_chunk, next_chunk, chunk_type)) = txn
                     .prepare(CHUNK_ROW_SQL)?
                     .query_one((&hashed_linked_chunk_id, chunk_id.index()), Self::map_row_to_chunk)
@@ -2041,6 +2185,7 @@ impl EventCacheStore for SqliteEventCacheStore {
                             identifier,
                             before_position,
                             &counters,
+                            &read,
                         )?;
                         ChunkContent::Items(events)
                     }
@@ -2062,11 +2207,13 @@ impl EventCacheStore for SqliteEventCacheStore {
         chunk_id: ChunkIdentifier,
         position: u64,
     ) -> Result<bool, Self::Error> {
+        let read = self.pending_chunk_read(PersistedReadOperation::Metadata, &linked_chunk_id);
         let linked_chunk_id =
             self.encryption.encode_linked_chunk(keys::LINKED_CHUNKS, &linked_chunk_id);
         self.read()
             .await?
             .with_transaction(move |txn| -> Result<_> {
+                let _read = read.start();
                 Ok(txn.query_row(
                     "SELECT COALESCE((SELECT id FROM linked_chunks INDEXED BY linked_chunks_tail_idx
                          WHERE linked_chunk_id = ?1 AND next IS NULL) = ?2, 0)
@@ -2084,6 +2231,10 @@ impl EventCacheStore for SqliteEventCacheStore {
         self.read_counters.snapshot()
     }
 
+    fn persisted_read_attribution(&self) -> PersistedReadAttribution {
+        self.read_ledger.snapshot()
+    }
+
     #[instrument(skip(self))]
     async fn chunk_has_events_after_position(
         &self,
@@ -2091,11 +2242,13 @@ impl EventCacheStore for SqliteEventCacheStore {
         chunk_id: ChunkIdentifier,
         after_position: u64,
     ) -> Result<bool, Self::Error> {
+        let read = self.pending_chunk_read(PersistedReadOperation::Metadata, &linked_chunk_id);
         let hashed_linked_chunk_id =
             self.encryption.encode_linked_chunk(keys::LINKED_CHUNKS, &linked_chunk_id);
         self.read()
             .await?
             .with_transaction(move |txn| -> Result<_> {
+                let _read = read.start();
                 Ok(txn.query_row(
                     CHUNK_HAS_EVENTS_AFTER_POSITION_SQL,
                     (&hashed_linked_chunk_id, chunk_id.index(), after_position),
@@ -2111,6 +2264,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         thread_id: &EventId,
         insert_default_if_missing: bool,
     ) -> Result<Option<ThreadInfo>, Self::Error> {
+        let read = self.pending_read(PersistedReadOperation::Metadata);
         let linked_chunk_id = LinkedChunkId::Thread(room_id, thread_id);
         let hashed_linked_chunk_id =
             self.encryption.encode_linked_chunk(keys::LINKED_CHUNKS, &linked_chunk_id);
@@ -2124,6 +2278,7 @@ impl EventCacheStore for SqliteEventCacheStore {
             .read()
             .await?
             .with_transaction(move |txn| {
+                let _read = read.start();
                 let maybe_encoded_thread_info = txn
                     .query_one(
                         "SELECT info FROM threads WHERE linked_chunk_id = ?",
@@ -2199,6 +2354,8 @@ impl EventCacheStore for SqliteEventCacheStore {
     async fn clear_all_events(&self, room_id: Option<&RoomId>) -> Result<(), Self::Error> {
         let _timer = timer!("method");
 
+        self.read_ledger.note_room_write(room_id);
+
         match room_id {
             // Clear all events.
             None => {
@@ -2273,6 +2430,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         linked_chunk_id: LinkedChunkId<'_>,
         event_ids: Vec<OwnedEventId>,
     ) -> Result<Vec<(OwnedEventId, Position)>, Self::Error> {
+        let read = self.pending_chunk_read(PersistedReadOperation::Metadata, &linked_chunk_id);
         let _timer = timer!("method");
 
         // If there's no events for which we want to check duplicates, we can
@@ -2304,6 +2462,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         self.read()
             .await?
             .with_transaction(move |txn| -> Result<_> {
+                let _read = read.start();
                 txn.chunk_large_query_over(
                     event_ids_and_hashed_event_ids,
                     None,
@@ -2383,6 +2542,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         room_id: &RoomId,
         event_id: &EventId,
     ) -> Result<Option<Event>, Self::Error> {
+        let read = self.pending_read(PersistedReadOperation::Event);
         let _timer = timer!("method");
 
         let encryption = self.encryption.clone();
@@ -2393,6 +2553,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         self.read()
             .await?
             .with_transaction(move |txn| -> Result<_> {
+                let read = read.start();
                 let Some(event) = txn
                     .prepare("SELECT content FROM events WHERE event_id = ? AND room_id = ?")?
                     .query_one((hashed_event_id, hashed_room_id), |row| row.get::<_, Vec<u8>>(0))
@@ -2402,6 +2563,7 @@ impl EventCacheStore for SqliteEventCacheStore {
                     return Ok(None);
                 };
 
+                read.open_event(&event);
                 Ok(Some(encryption.decode_event(&event)?))
             })
             .await
@@ -2414,6 +2576,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         event_id: &EventId,
         filters: Option<&[RelationType]>,
     ) -> Result<Vec<(Event, Option<Position>)>, Self::Error> {
+        let read = self.pending_read(PersistedReadOperation::Relations);
         let _timer = timer!("method");
 
         let hashed_room_id = self.encryption.encode_room_id(keys::EVENTS, room_id);
@@ -2427,6 +2590,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         self.read()
             .await?
             .with_transaction(move |txn| -> Result<_> {
+                let read = read.start();
                 find_event_relations_transaction(
                     &encryption,
                     hashed_room_id,
@@ -2434,6 +2598,7 @@ impl EventCacheStore for SqliteEventCacheStore {
                     hashed_event_id,
                     filters,
                     txn,
+                    &read,
                 )
             })
             .await
@@ -2445,6 +2610,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         room_id: &RoomId,
         cutoff_ms: u64,
     ) -> Result<Vec<Event>, Self::Error> {
+        let read = self.pending_read(PersistedReadOperation::RoomEvents);
         let _timer = timer!("method");
 
         let encryption = self.encryption.clone();
@@ -2453,6 +2619,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         self.read()
             .await?
             .with_transaction(move |txn| -> Result<_> {
+                let read = read.start();
                 let mut results = Vec::new();
                 let mut statement = txn.prepare(
                     "SELECT content \
@@ -2464,8 +2631,9 @@ impl EventCacheStore for SqliteEventCacheStore {
                     .query_map((&hashed_room_id, cutoff_ms), |row| row.get::<_, Vec<u8>>(0))?;
 
                 for row in rows {
-                    let event = encryption.decode_event(&row?)?;
-                    results.push(event);
+                    let encoded = row?;
+                    read.open_event(&encoded);
+                    results.push(encryption.decode_event(&encoded)?);
                 }
 
                 Ok(results)
@@ -2480,6 +2648,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         event_type: Option<&str>,
         session_id: Option<&str>,
     ) -> Result<Vec<Event>, Self::Error> {
+        let read = self.pending_read(PersistedReadOperation::RoomEvents);
         let _timer = timer!("method");
 
         let encryption = self.encryption.clone();
@@ -2497,6 +2666,7 @@ impl EventCacheStore for SqliteEventCacheStore {
         self.read()
             .await?
             .with_transaction(move |txn| -> Result<_> {
+                let read = read.start();
                 // I'm not sure why clippy claims that the clones aren't
                 // required. The compiler tells us that the lifetimes aren't
                 // long enough if we remove them. Doesn't matter much so let's
@@ -2525,7 +2695,9 @@ impl EventCacheStore for SqliteEventCacheStore {
                 let mut events = Vec::new();
 
                 for encoded_event in statement.query_map(keys, |row| row.get::<_, Vec<u8>>(0))? {
-                    match encryption.decode_event(&encoded_event?) {
+                    let encoded_event = encoded_event?;
+                    read.open_event(&encoded_event);
+                    match encryption.decode_event(&encoded_event) {
                         Ok(event) => events.push(event),
                         Err(err) if skip_undecodable => {
                             error!("skipping a stored redaction that can't be decoded: {err}");
@@ -2582,7 +2754,11 @@ impl EventCacheStore for SqliteEventCacheStore {
 
                 Ok(())
             })
-            .await
+            .await?;
+
+        self.read_ledger.note_room_write(Some(room_id));
+
+        Ok(())
     }
 
     async fn close(&self) -> Result<(), Self::Error> {
@@ -2609,6 +2785,7 @@ fn find_event_relations_transaction(
     hashed_event_id: Key,
     filters: Option<Vec<RelationType>>,
     txn: &Transaction<'_>,
+    read: &ActiveRead,
 ) -> Result<Vec<(Event, Option<Position>)>> {
     let get_rows = |row: &rusqlite::Row<'_>| {
         Ok((
@@ -2624,6 +2801,7 @@ fn find_event_relations_transaction(
 
         for result in transaction {
             let (event, chunk_id, index): (Vec<u8>, Option<u64>, _) = result?;
+            read.open_event(&event);
             let event = encryption.decode_event(&event)?;
 
             // Only build the position if both the chunk_id and position were
@@ -2755,7 +2933,7 @@ mod tests {
     use std::{
         path::PathBuf,
         sync::{
-            LazyLock,
+            Arc, LazyLock,
             atomic::{AtomicU32, Ordering::SeqCst},
         },
     };
@@ -2767,6 +2945,10 @@ mod tests {
             store::{
                 EventCacheStore, EventCacheStoreError, IntoEventCacheStore,
                 integration_tests::EventCacheStoreIntegrationTests,
+                read_attribution::{
+                    PersistedReadAttribution, PersistedReadOperation, PersistedReadOrigin,
+                    PersistedReadWork, with_read_origin,
+                },
             },
         },
         event_cache_store_integration_tests, event_cache_store_integration_tests_time,
@@ -3190,6 +3372,153 @@ mod tests {
     /// A healthy chain performs zero event-body reads: the topology snapshot
     /// succeeds even when every stored event body is corrupted, while the
     /// full-chunk loader fails on the same data.
+    /// Two chunks: `$a` and `$b`, then `$c`.
+    async fn store_two_chunks(store: &SqliteEventCacheStore, room_id: &RoomId) {
+        let f = EventFactory::new().room(room_id).sender(user_id!("@alice:example.invalid"));
+        let text = |body: &str, id: &EventId| f.text_msg(body).event_id(id).into_event();
+        store
+            .handle_linked_chunk_updates(
+                LinkedChunkId::Room(room_id),
+                vec![
+                    Update::NewItemsChunk { previous: None, new: CId::new(0), next: None },
+                    Update::PushItems {
+                        at: Position::new(CId::new(0), 0),
+                        items: vec![text("a", event_id!("$a")), text("b", event_id!("$b"))],
+                    },
+                    Update::NewItemsChunk {
+                        previous: Some(CId::new(0)),
+                        new: CId::new(1),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(CId::new(1), 0),
+                        items: vec![text("c", event_id!("$c"))],
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[async_test]
+    async fn test_interleaved_reads_are_counted_once_for_their_origin() {
+        let store = get_event_cache_store().await.expect("creating cache store failed");
+        let room_id = room_id!("!r0:example.invalid");
+        store_two_chunks(&store, room_id).await;
+        assert_eq!(store.persisted_read_attribution(), PersistedReadAttribution::default());
+
+        // All the tasks are in their scope before the first one reads, and they
+        // meet again between two reads.
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let tasks = [
+            (PersistedReadOrigin::Crawler, 1),
+            (PersistedReadOrigin::Hydration, 2),
+            (PersistedReadOrigin::Unknown, 3),
+        ]
+        .map(|(origin, previous_reads)| {
+            let (store, barrier) = (store.clone(), barrier.clone());
+            tokio::spawn(with_read_origin(origin, async move {
+                let room = LinkedChunkId::Room(room_id);
+                barrier.wait().await;
+                store.load_last_chunk(room).await.unwrap();
+                barrier.wait().await;
+                for _ in 0..previous_reads {
+                    store.load_previous_chunk(room, CId::new(1)).await.unwrap();
+                }
+            }))
+        });
+        for task in tasks {
+            task.await.unwrap();
+        }
+
+        let reads = store.persisted_read_attribution();
+        for (origin, previous_reads) in [
+            (PersistedReadOrigin::Crawler, 1),
+            (PersistedReadOrigin::Hydration, 2),
+            (PersistedReadOrigin::Unknown, 3),
+        ] {
+            assert_eq!(reads.calls(origin, PersistedReadOperation::TailChunk), 1);
+            assert_eq!(reads.calls(origin, PersistedReadOperation::PreviousChunk), previous_reads);
+            assert_eq!(reads.work(origin).body_opens, 1 + previous_reads);
+            assert_eq!(reads.work(origin).rows, 1 + 2 * previous_reads);
+        }
+
+        // The sum over the origins is what the store counted on its own.
+        let sum = |value: fn(PersistedReadWork) -> u64| -> u64 {
+            PersistedReadOrigin::ALL.iter().map(|origin| value(reads.work(*origin))).sum()
+        };
+        let store_reads = store.persisted_event_read_diagnostics();
+        assert_eq!(sum(|work| work.body_opens), store_reads.chunk_body_opens);
+        assert_eq!(sum(|work| work.rows), store_reads.body_rows_decoded);
+        assert_eq!(sum(|work| work.bytes), store_reads.body_bytes_decoded);
+        // Nine reads of two chunks that nobody wrote: seven were repeated.
+        assert_eq!(sum(|work| work.repeated_chunks), 7);
+        assert_eq!(sum(|work| work.changed_chunks), 0);
+    }
+
+    #[async_test]
+    async fn test_reads_that_find_nothing_or_fail_are_counted() {
+        let store = get_event_cache_store().await.expect("creating cache store failed");
+        let room_id = room_id!("!r0:example.invalid");
+        let room = LinkedChunkId::Room(room_id);
+        let origin = PersistedReadOrigin::RoomProjection;
+
+        with_read_origin(origin, async {
+            assert!(store.load_last_chunk(room).await.unwrap().0.is_none());
+            assert!(store.find_event(room_id, event_id!("$a")).await.unwrap().is_none());
+            store_two_chunks(&store, room_id).await;
+            corrupt_all_event_contents(&store, room_id).await;
+            assert!(store.load_last_chunk(room).await.is_err());
+            store.load_all_chunks_metadata(room).await.unwrap();
+        })
+        .await;
+
+        let reads = store.persisted_read_attribution();
+        assert_eq!(reads.calls(origin, PersistedReadOperation::TailChunk), 2);
+        assert_eq!(reads.calls(origin, PersistedReadOperation::Event), 1);
+        assert_eq!(reads.calls(origin, PersistedReadOperation::Metadata), 1);
+        assert_eq!(reads.total_calls(origin), 4);
+        assert_eq!(reads.total_calls(PersistedReadOrigin::Unknown), 0);
+    }
+
+    #[async_test]
+    async fn test_repeated_reads_know_the_account_and_the_writes() {
+        let store = get_event_cache_store().await.expect("creating cache store failed");
+        let other_account = get_event_cache_store().await.expect("creating cache store failed");
+        let room_id = room_id!("!r0:example.invalid");
+        let room = LinkedChunkId::Room(room_id);
+        store_two_chunks(&store, room_id).await;
+        store_two_chunks(&other_account, room_id).await;
+        let repeated = |store: &SqliteEventCacheStore| {
+            let work = store.persisted_read_attribution().work(PersistedReadOrigin::Unknown);
+            (work.repeated_chunks, work.changed_chunks)
+        };
+
+        store.load_last_chunk(room).await.unwrap();
+        other_account.load_last_chunk(room).await.unwrap();
+        assert_eq!(repeated(&store), (0, 0));
+        assert_eq!(repeated(&other_account), (0, 0), "the same room of another account");
+
+        store.load_last_chunk(room).await.unwrap();
+        assert_eq!(repeated(&store), (1, 0));
+
+        // The tail grows: reading it again is useful.
+        let f = EventFactory::new().room(room_id).sender(user_id!("@alice:example.invalid"));
+        store
+            .handle_linked_chunk_updates(
+                room,
+                vec![Update::PushItems {
+                    at: Position::new(CId::new(1), 1),
+                    items: vec![f.text_msg("d").event_id(event_id!("$d")).into_event()],
+                }],
+            )
+            .await
+            .unwrap();
+        store.load_last_chunk(room).await.unwrap();
+        assert_eq!(repeated(&store), (1, 1));
+        assert_eq!(repeated(&other_account), (0, 0));
+    }
+
     #[async_test]
     async fn test_load_chunk_topology_healthy_chain_never_decodes_bodies() {
         let store = get_event_cache_store().await.expect("creating cache store failed");
